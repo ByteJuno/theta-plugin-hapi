@@ -1,5 +1,7 @@
 package io.github.bytejuno.theta.plugin.hapi
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -27,12 +29,15 @@ internal class HapiClient(
     private val connectTimeoutMs: Int = 10_000,
     private val readTimeoutMs: Int = 30_000,
 ) {
-    @Volatile private var cachedJwt: String? = null
-    @Volatile private var cachedBaseUrl: String? = null
+    private class Auth(val url: String, val jwt: String)
+    @Volatile private var cachedAuth: Auth? = null
 
-    fun clearAuthCache() {
-        cachedJwt = null
-        cachedBaseUrl = null
+    private val nativeDrafts = java.util.concurrent.ConcurrentHashMap<String, HapiNativeDraft>()
+    internal fun draftFor(id: String) = nativeDrafts.computeIfAbsent(id) { HapiNativeDraft() }
+
+    fun clearAuthCache(resetDrafts: Boolean = true) {
+        if (resetDrafts) nativeDrafts.clear()
+        cachedAuth = null
     }
 
     internal suspend fun resolveAuth(): Pair<String, String> = withContext(Dispatchers.IO) {
@@ -51,7 +56,7 @@ internal class HapiClient(
         response.code in 200..299
     }
 
-    suspend fun testConnection(): HapiOverview = withContext(Dispatchers.IO) {
+    suspend fun testConnection(refreshAuth: Boolean = true): HapiOverview = withContext(Dispatchers.IO) {
         val baseUrl = requireBaseUrl()
         val healthResp = runCatching {
             rawRequest("GET", "$baseUrl/health", null, null, emptyMap())
@@ -60,7 +65,7 @@ internal class HapiClient(
         val healthJson = healthResp?.body?.let(::parseJsonObjectOrNull)
         val hubVersion = healthJson?.let { with(HapiJsonParser) { it.str("version") } }.orEmpty()
         val protocolVersion = healthJson?.let { with(HapiJsonParser) { it.int("protocolVersion") } }
-        clearAuthCache()
+        if (refreshAuth) clearAuthCache(resetDrafts = false)
         val machines = listMachines()
         val sessions = listSessions(activeOnly = false, limit = 50)
         HapiOverview(
@@ -115,7 +120,7 @@ internal class HapiClient(
     suspend fun getSession(sessionId: String): HapiSession = withContext(Dispatchers.IO) {
         val encoded = encodeSegment(sessionId)
         val obj = authedJson("GET", "/api/sessions/$encoded")
-        HapiJsonParser.parseSingleSession(obj)
+        HapiJsonParser.parseSingleSession(obj)?.takeIf { it.id == sessionId }
             ?: throw HapiApiException(null, "Unexpected session response from HAPI.")
     }
 
@@ -216,8 +221,28 @@ internal class HapiClient(
         )
     }
 
+    private enum class WriteMode { NORMAL, REOPEN, TAKE_CONTROL }
+
+    // Tools and plugin-owned sheets can operate without a visible chat. Re-read the server lock
+    // at the same boundary for every path and never issue a mutation after navigation cancellation.
+    private suspend fun writableSession(id: String, mode: WriteMode = WriteMode.NORMAL): HapiSession {
+        require(id.isNotBlank())
+        val current = getSession(id)
+        currentCoroutineContext().ensureActive()
+        val allowed = when (mode) {
+            WriteMode.NORMAL -> current.canChat
+            WriteMode.REOPEN -> !current.terminalOwned
+            WriteMode.TAKE_CONTROL -> !current.archived
+        }
+        if (current.readOnly || !allowed) throw HapiApiException(null, "HAPI session is read-only.")
+        return current
+    }
+
+    private suspend fun checkedSegment(id: String, mode: WriteMode = WriteMode.NORMAL) =
+        encodeSegment(writableSession(id, mode).id)
+
     suspend fun resumeSession(sessionId: String, permissionMode: String? = null): String = withContext(Dispatchers.IO) {
-        val encoded = encodeSegment(sessionId)
+        val encoded = checkedSegment(sessionId)
         val payload = buildJsonObject {
             permissionMode?.trim()?.takeIf { it.isNotEmpty() }?.let { put("permissionMode", it) }
         }
@@ -226,14 +251,14 @@ internal class HapiClient(
     }
 
     suspend fun reopenSession(sessionId: String): String = withContext(Dispatchers.IO) {
-        val encoded = encodeSegment(sessionId)
+        val encoded = checkedSegment(sessionId, WriteMode.REOPEN)
         val obj = authedJson("POST", "/api/sessions/$encoded/reopen", buildJsonObject {})
         with(HapiJsonParser) { obj.str("sessionId") }?.takeIf { it.isNotBlank() } ?: sessionId
     }
 
     suspend fun renameSession(sessionId: String, name: String, titleLocked: Boolean? = null): JsonObject =
         withContext(Dispatchers.IO) {
-            val encoded = encodeSegment(sessionId)
+            val encoded = checkedSegment(sessionId)
             val payload = buildJsonObject {
                 put("name", name.trim())
                 if (titleLocked != null) put("titleLocked", titleLocked)
@@ -246,33 +271,33 @@ internal class HapiClient(
         require(normalized in setOf("none", "project", "global")) {
             "Unsupported pin mode '$mode'. Expected none, project, or global."
         }
-        val encoded = encodeSegment(sessionId)
+        val encoded = checkedSegment(sessionId)
         authedJson("PUT", "/api/sessions/$encoded/pin", buildJsonObject { put("mode", normalized) })
     }
 
     suspend fun archiveSession(sessionId: String): JsonObject = withContext(Dispatchers.IO) {
-        val encoded = encodeSegment(sessionId)
+        val encoded = checkedSegment(sessionId)
         authedJson("POST", "/api/sessions/$encoded/archive", buildJsonObject {})
     }
 
     suspend fun deleteSession(sessionId: String): JsonObject = withContext(Dispatchers.IO) {
-        val encoded = encodeSegment(sessionId)
+        val encoded = checkedSegment(sessionId)
         authedJson("DELETE", "/api/sessions/$encoded", null)
     }
 
     suspend fun switchToRemote(sessionId: String): JsonObject = withContext(Dispatchers.IO) {
-        val encoded = encodeSegment(sessionId)
+        val encoded = checkedSegment(sessionId, WriteMode.TAKE_CONTROL)
         authedJson("POST", "/api/sessions/$encoded/switch", buildJsonObject {})
     }
 
     suspend fun setPermissionMode(sessionId: String, mode: String): JsonObject = withContext(Dispatchers.IO) {
-        val encoded = encodeSegment(sessionId)
+        val encoded = checkedSegment(sessionId)
         authedJson("POST", "/api/sessions/$encoded/permission-mode", buildJsonObject { put("mode", mode.trim()) })
     }
 
     suspend fun setSessionModel(sessionId: String, model: String?, effort: String? = null): JsonObject =
         withContext(Dispatchers.IO) {
-            val encoded = encodeSegment(sessionId)
+            val encoded = checkedSegment(sessionId)
             val payload = buildJsonObject {
                 if (model.isNullOrBlank()) put("model", kotlinx.serialization.json.JsonNull)
                 else put("model", model.trim())
@@ -283,7 +308,7 @@ internal class HapiClient(
 
     suspend fun setSessionEffort(sessionId: String, flavor: String, effort: String?): JsonObject =
         withContext(Dispatchers.IO) {
-            val encoded = encodeSegment(sessionId)
+            val encoded = checkedSegment(sessionId)
             val f = flavor.lowercase()
             if (f == "codex" || f == "opencode") {
                 val payload = buildJsonObject {
@@ -341,19 +366,19 @@ internal class HapiClient(
                 deliveryMode?.trim()?.takeIf { it.isNotEmpty() }?.let { put("deliveryMode", it) }
             }
         }
-        val encoded = encodeSegment(targetSessionId)
+        val encoded = checkedSegment(targetSessionId)
         authedJson("POST", "/api/sessions/$encoded/messages", payload)
         localId
     }
 
     suspend fun cancelQueuedMessage(sessionId: String, messageId: String): JsonObject = withContext(Dispatchers.IO) {
-        val encodedS = encodeSegment(sessionId)
+        val encodedS = checkedSegment(sessionId)
         val encodedM = encodeSegment(messageId)
         authedJson("DELETE", "/api/sessions/$encodedS/messages/$encodedM", null)
     }
 
     suspend fun steerQueuedMessage(sessionId: String, messageId: String): JsonObject = withContext(Dispatchers.IO) {
-        val encodedS = encodeSegment(sessionId)
+        val encodedS = checkedSegment(sessionId)
         val encodedM = encodeSegment(messageId)
         authedJson("POST", "/api/sessions/$encodedS/messages/$encodedM/steer", buildJsonObject {})
     }
@@ -377,7 +402,7 @@ internal class HapiClient(
     }
 
     suspend fun createScratchlistEntry(sessionId: String, text: String): HapiScratchlistEntry? = withContext(Dispatchers.IO) {
-        val encoded = encodeSegment(sessionId)
+        val encoded = checkedSegment(sessionId)
         val payload = buildJsonObject {
             put("text", text.trim())
             put("entryId", UUID.randomUUID().toString())
@@ -396,7 +421,7 @@ internal class HapiClient(
     }
 
     suspend fun deleteScratchlistEntry(sessionId: String, entryId: String): JsonObject = withContext(Dispatchers.IO) {
-        val encodedS = encodeSegment(sessionId)
+        val encodedS = checkedSegment(sessionId)
         val encodedE = encodeSegment(entryId)
         authedJson("DELETE", "/api/sessions/$encodedS/scratchlist/$encodedE", null)
     }
@@ -507,19 +532,24 @@ internal class HapiClient(
             "denied", "abort" -> "deny"
             else -> throw IllegalArgumentException("Unsupported decision '$decision'. Expected approved, approved_for_session, denied, or abort.")
         }
+        val current = writableSession(sessionId)
+        val pending = current.pendingPermissions.firstOrNull { it.requestId == requestId }
+        if (pending == null || (instanceId != null && instanceId != pending.instanceId)) {
+            throw HapiApiException(null, "HAPI permission request has expired.")
+        }
         val encodedSession = encodeSegment(sessionId)
         val encodedReq = encodeSegment(requestId)
         val payload = buildJsonObject {
             put("decision", normalized)
             if (answers != null) put("answers", answers)
             mode?.trim()?.takeIf { it.isNotEmpty() }?.let { put("mode", it) }
-            instanceId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("instanceId", it) }
+            pending.instanceId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("instanceId", it) }
         }
         authedJson("POST", "/api/sessions/$encodedSession/permissions/$encodedReq/$action", payload)
     }
 
     suspend fun abortSession(sessionId: String): JsonObject = withContext(Dispatchers.IO) {
-        val encoded = encodeSegment(sessionId)
+        val encoded = checkedSegment(sessionId)
         authedJson("POST", "/api/sessions/$encoded/abort", buildJsonObject {})
     }
 
@@ -549,11 +579,24 @@ internal class HapiClient(
         return parsed ?: buildJsonObject { put("ok", true) }
     }
 
-    private fun ensureJwt(baseUrl: String, forceRefresh: Boolean): String {
-        if (!forceRefresh && cachedBaseUrl == baseUrl) {
-            cachedJwt?.let { return it }
+    /** A failed scan must leave both the current account and its auth cache intact. */
+    internal suspend fun connectPair(pair: HapiPairing, directory: String): HapiSettings = withContext(Dispatchers.IO) {
+        val url = HapiUrlPolicy.normalize(pair.url)
+        val jwt = authenticate(url, pair.token)
+        currentCoroutineContext().ensureActive()
+        configStore.save(url, false, directory, pair.token).also {
+            cachedAuth = Auth(url, jwt)
         }
-        val accessToken = resolveAccessToken(baseUrl)
+    }
+
+    private fun ensureJwt(baseUrl: String, forceRefresh: Boolean): String {
+        if (!forceRefresh) cachedAuth?.takeIf { it.url == baseUrl }?.let { return it.jwt }
+        val jwt = authenticate(baseUrl, resolveAccessToken(baseUrl))
+        cachedAuth = Auth(baseUrl, jwt)
+        return jwt
+    }
+
+    private fun authenticate(baseUrl: String, accessToken: String): String {
         val authBody = buildJsonObject { put("accessToken", accessToken) }.toString()
         val authResp = rawRequest("POST", "$baseUrl/api/auth", authBody, null, emptyMap())
         val authJson = parseJsonObjectOrNull(authResp.body)
@@ -565,14 +608,16 @@ internal class HapiClient(
         val jwt = authJson?.let { with(HapiJsonParser) { it.str("token") } }
             ?.takeIf { it.isNotBlank() }
             ?: throw HapiApiException(null, "HAPI /api/auth did not return a JWT token.")
-        cachedBaseUrl = baseUrl
-        cachedJwt = jwt
         return jwt
     }
 
     private fun resolveAccessToken(baseUrl: String): String {
-        configStore.accessToken()?.let { return it }
-        val settings = configStore.load()
+        val settings = synchronized(configStore) {
+            val current = configStore.load()
+            check(current.serverUrl == baseUrl) { "HAPI settings changed. Reopen the session." }
+            configStore.accessToken()?.let { return it }
+            current
+        }
         if (!settings.autoLogin) {
             throw HapiApiException(
                 null,

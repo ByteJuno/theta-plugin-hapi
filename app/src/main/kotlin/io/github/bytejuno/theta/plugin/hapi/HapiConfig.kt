@@ -159,6 +159,7 @@ internal class HapiConfigStore(
         return clamped
     }
 
+    @Synchronized
     fun save(
         serverUrl: String,
         autoLogin: Boolean,
@@ -168,6 +169,11 @@ internal class HapiConfigStore(
         sessionDisplayLimit: Int? = null,
     ): HapiSettings {
         val normalizedUrl = if (serverUrl.isBlank()) "" else HapiUrlPolicy.normalize(serverUrl)
+        val changedServer = normalizedUrl != prefs.get(KEY_SERVER_URL).orEmpty()
+        if (changedServer && newAccessToken.isNullOrBlank() && !clearAccessToken && accessToken() != null) {
+            require(autoLogin || normalizedUrl.isEmpty()) { "Enter a new Access Token for the new HAPI server." }
+            secrets.remove(KEY_ACCESS_TOKEN)
+        }
         prefs.put(KEY_SERVER_URL, normalizedUrl.ifEmpty { null })
         prefs.put(KEY_AUTO_LOGIN, if (autoLogin) "true" else "false")
         prefs.put(KEY_DEFAULT_DIR, defaultDirectory.trim().ifEmpty { null })

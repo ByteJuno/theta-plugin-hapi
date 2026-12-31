@@ -83,7 +83,7 @@ internal fun HapiSettingsScreen(
         statusIsError = isError
     }
 
-    fun refreshOverview(silentIfUnconfigured: Boolean = false) {
+    fun refreshOverview(silentIfUnconfigured: Boolean = false, refreshAuth: Boolean = true) {
         scope.launch {
             if (savedSettings.serverUrl.isBlank()) {
                 if (!silentIfUnconfigured) showStatus(
@@ -94,7 +94,7 @@ internal fun HapiSettingsScreen(
             }
             busy = true
             try {
-                val result = client.testConnection()
+                val result = client.testConnection(refreshAuth)
                 overview = result
                 val online = result.machines.count { it.active }
                 val activeSessions = result.sessions.count { it.active }
@@ -137,158 +137,208 @@ internal fun HapiSettingsScreen(
     } ?: if (savedSettings.serverUrl.isNotBlank()) savedSettings.serverUrl else null
 
     ThetaSettingsPage(title = "HAPI", subtitle = subtitle) {
-        // Section 1: Connection
-        ThetaSectionTitle(hapiUiTr("连接与鉴权", "Connection & Auth"))
-        ThetaCard {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                ThetaTextField(
-                    value = serverUrl,
-                    onValueChange = { serverUrl = it },
-                    label = { Text(hapiUiTr("HAPI Hub 地址", "HAPI Hub URL")) },
-                    placeholder = { Text(hapiUiTr("例如 100.120.32.105:3006 或 https://hapi.example.com", "e.g. 100.120.32.105:3006 or https://hapi.example.com")) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                ThetaTextField(
-                    value = tokenInput,
-                    onValueChange = { tokenInput = it },
-                    label = {
-                        Text(
-                            if (savedSettings.hasAccessToken) {
-                                hapiUiTr("Access Token（已加密保存，留空不变）", "Access Token (encrypted; leave blank to keep)")
-                            } else {
-                                hapiUiTr("Access Token（可选）", "Access Token (optional)")
-                            },
-                        )
-                    },
-                    placeholder = { Text("HAPI cliApiToken") },
-                    singleLine = true,
-                    visualTransformation = if (tokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        TextButton(
-                            onClick = { tokenVisible = !tokenVisible },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                        ) {
-                            Text(if (tokenVisible) hapiUiTr("隐藏", "Hide") else hapiUiTr("显示", "Show"), style = MaterialTheme.typography.labelMedium)
+        val pairing = remember {
+            // Older hosts still provide the manual connection form.
+            try { io.github.bytejuno.thetacore.sdk.ui.LocalThetaPairing }
+            catch (_: NoClassDefFoundError) { null }
+        }?.current
+        var manual by remember { mutableStateOf(false) }
+        if (pairing != null) {
+            ThetaSectionTitle(hapiUiTr("连接 HAPI", "Connect to HAPI"))
+            ThetaCard {
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(hapiUiTr("扫描 HAPI Hub 显示的网页码或客户端配对码。", "Scan either QR code shown by HAPI Hub."),
+                        style = MaterialTheme.typography.bodySmall, color = tokens.onSurfaceVariant)
+                    pairing.Actions(!busy, { input -> parseHapiPairing(input)?.url }) { input ->
+                        val pair = parseHapiPairing(input) ?: return@Actions
+                        busy = true
+                        scope.launch {
+                            try {
+                                val changed = pair.url != savedSettings.serverUrl
+                                showStatus(HapiL10n.tr("正在验证连接…", "Checking connection…", appContext))
+                                val updated = client.connectPair(pair, if (changed) "" else defaultDir)
+                                savedSettings = updated
+                                serverUrl = updated.serverUrl
+                                defaultDir = updated.defaultDirectory
+                                overview = null
+                                autoLogin = false
+                                tokenInput = ""
+                                tokenVisible = false
+                                manual = false
+                                showStatus(HapiL10n.tr("正在连接…", "Connecting…", appContext))
+                                refreshOverview(refreshAuth = false)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                busy = false
+                                showStatus(HapiL10n.tr("配对失败，请检查地址、网络和配对码", "Pairing failed. Check the address, network and code.", appContext), true)
+                            }
                         }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
+                    }
+                    statusMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall,
+                        color = if (statusIsError) tokens.error else tokens.primary) }
+                    TextButton(onClick = { manual = !manual }, enabled = !busy) {
+                        Text(if (manual) hapiUiTr("收起手动配置", "Hide manual setup")
+                            else hapiUiTr("手动配置", "Manual setup"))
+                    }
+                }
+            }
+        }
+        if (pairing == null || manual) {
+            // Section 1: Connection
+            ThetaSectionTitle(hapiUiTr("连接与鉴权", "Connection & Auth"))
+            ThetaCard {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    ThetaTextField(
+                        value = serverUrl,
+                        onValueChange = { serverUrl = it },
+                        label = { Text(hapiUiTr("HAPI Hub 地址", "HAPI Hub URL")) },
+                        placeholder = { Text(hapiUiTr("例如 100.120.32.105:3006 或 https://hapi.example.com", "e.g. 100.120.32.105:3006 or https://hapi.example.com")) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    ThetaTextField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it },
+                        label = {
+                            Text(
+                                if (savedSettings.hasAccessToken) {
+                                    hapiUiTr("Access Token（已加密保存，留空不变）", "Access Token (encrypted; leave blank to keep)")
+                                } else {
+                                    hapiUiTr("Access Token（可选）", "Access Token (optional)")
+                                },
+                            )
+                        },
+                        placeholder = { Text("HAPI cliApiToken") },
+                        singleLine = true,
+                        visualTransformation = if (tokenVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            TextButton(
+                                onClick = { tokenVisible = !tokenVisible },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            ) {
+                                Text(if (tokenVisible) hapiUiTr("隐藏", "Hide") else hapiUiTr("显示", "Show"), style = MaterialTheme.typography.labelMedium)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    if (savedSettings.hasAccessToken) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = hapiUiTr("令牌已保存在 Theta 加密密钥库", "Token stored in Theta encrypted keystore"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.primary,
+                            )
+                            TextButton(
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                onClick = {
+                                    scope.launch {
+                                        val updated = withContext(Dispatchers.IO) {
+                                            configStore.save(
+                                                serverUrl = serverUrl,
+                                                autoLogin = autoLogin,
+                                                defaultDirectory = defaultDir,
+                                                newAccessToken = null,
+                                                clearAccessToken = true,
+                                            )
+                                        }
+                                        savedSettings = updated
+                                        tokenInput = ""
+                                        showStatus(HapiL10n.tr("已清除保存的 Access Token", "Saved Access Token cleared", appContext))
+                                    }
+                                },
+                            ) {
+                                Text(hapiUiTr("清除令牌", "Clear Token"), style = MaterialTheme.typography.labelMedium, color = tokens.error)
+                            }
+                        }
+                    }
+
+                    ThetaTextField(
+                        value = defaultDir,
+                        onValueChange = { defaultDir = it },
+                        label = { Text(hapiUiTr("默认工作目录（可选）", "Default working directory (optional)")) },
+                        placeholder = { Text("/home/ubuntu/ai-work") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                ThetaDivider()
+
+                ThetaSwitchRow(
+                    title = hapiUiTr("Tailscale 无感登录", "Tailscale seamless login"),
+                    subtitle = hapiUiTr("通过可信 Tailscale / 家庭局域网自动换取凭据", "Automatically obtain credentials over trusted Tailscale / LAN"),
+                    checked = autoLogin,
+                    onCheckedChange = { autoLogin = it },
                 )
 
-                if (savedSettings.hasAccessToken) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = hapiUiTr("令牌已保存在 Theta 加密密钥库", "Token stored in Theta encrypted keystore"),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = tokens.primary,
-                        )
-                        TextButton(
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                            onClick = {
-                                scope.launch {
+                ThetaDivider()
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    ThetaPrimaryButton(
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            scope.launch {
+                                busy = true
+                                try {
                                     val updated = withContext(Dispatchers.IO) {
                                         configStore.save(
                                             serverUrl = serverUrl,
                                             autoLogin = autoLogin,
                                             defaultDirectory = defaultDir,
-                                            newAccessToken = null,
-                                            clearAccessToken = true,
+                                            newAccessToken = tokenInput.ifBlank { null },
+                                            sessionDisplayLimit = sessionLimitInput.trim().toIntOrNull(),
                                         )
                                     }
                                     savedSettings = updated
+                                    serverUrl = updated.serverUrl
+                                    defaultDir = updated.defaultDirectory
+                                    sessionLimit = updated.sessionDisplayLimit
+                                    sessionLimitInput = updated.sessionDisplayLimit.toString()
                                     tokenInput = ""
-                                    showStatus(HapiL10n.tr("已清除保存的 Access Token", "Saved Access Token cleared", appContext))
+                                    showStatus(HapiL10n.tr("配置已保存", "Settings saved", appContext))
+                                    if (updated.serverUrl.isNotBlank() && (updated.hasAccessToken || updated.autoLogin)) {
+                                        refreshOverview(silentIfUnconfigured = true)
+                                    }
+                                } catch (error: Exception) {
+                                    showStatus(error.message ?: HapiL10n.tr("保存失败", "Save failed", appContext), isError = true)
+                                } finally {
+                                    busy = false
                                 }
-                            },
-                        ) {
-                            Text(hapiUiTr("清除令牌", "Clear Token"), style = MaterialTheme.typography.labelMedium, color = tokens.error)
-                        }
-                    }
-                }
-
-                ThetaTextField(
-                    value = defaultDir,
-                    onValueChange = { defaultDir = it },
-                    label = { Text(hapiUiTr("默认工作目录（可选）", "Default working directory (optional)")) },
-                    placeholder = { Text("/home/ubuntu/ai-work") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-
-            ThetaDivider()
-
-            ThetaSwitchRow(
-                title = hapiUiTr("Tailscale 无感登录", "Tailscale seamless login"),
-                subtitle = hapiUiTr("通过可信 Tailscale / 家庭局域网自动换取凭据", "Automatically obtain credentials over trusted Tailscale / LAN"),
-                checked = autoLogin,
-                onCheckedChange = { autoLogin = it },
-            )
-
-            ThetaDivider()
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                ThetaPrimaryButton(
-                    enabled = !busy,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        scope.launch {
-                            busy = true
-                            try {
-                                val updated = withContext(Dispatchers.IO) {
-                                    configStore.save(
-                                        serverUrl = serverUrl,
-                                        autoLogin = autoLogin,
-                                        defaultDirectory = defaultDir,
-                                        newAccessToken = tokenInput.ifBlank { null },
-                                        sessionDisplayLimit = sessionLimitInput.trim().toIntOrNull(),
-                                    )
-                                }
-                                savedSettings = updated
-                                serverUrl = updated.serverUrl
-                                defaultDir = updated.defaultDirectory
-                                sessionLimit = updated.sessionDisplayLimit
-                                sessionLimitInput = updated.sessionDisplayLimit.toString()
-                                tokenInput = ""
-                                showStatus(HapiL10n.tr("配置已保存", "Settings saved", appContext))
-                                if (updated.serverUrl.isNotBlank() && (updated.hasAccessToken || updated.autoLogin)) {
-                                    refreshOverview(silentIfUnconfigured = true)
-                                }
-                            } catch (error: Exception) {
-                                showStatus(error.message ?: HapiL10n.tr("保存失败", "Save failed", appContext), isError = true)
-                            } finally {
-                                busy = false
                             }
-                        }
-                    },
-                ) {
-                    Text(hapiUiTr("保存配置", "Save"))
-                }
-                ThetaSecondaryButton(
-                    enabled = !busy,
-                    modifier = Modifier.weight(1f),
-                    onClick = { refreshOverview(silentIfUnconfigured = false) },
-                ) {
-                    if (busy) {
-                        ThetaCircularProgress(size = 15.dp, strokeWidth = 2.dp)
-                        Spacer(Modifier.width(6.dp))
+                        },
+                    ) {
+                        Text(hapiUiTr("保存配置", "Save"))
                     }
-                    Text(hapiUiTr("测试连接", "Test"))
+                    ThetaSecondaryButton(
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                        onClick = { refreshOverview(silentIfUnconfigured = false) },
+                    ) {
+                        if (busy) {
+                            ThetaCircularProgress(size = 15.dp, strokeWidth = 2.dp)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(hapiUiTr("测试连接", "Test"))
+                    }
                 }
             }
+
         }
 
         // Section 2: Display & reading preference
@@ -433,7 +483,7 @@ internal fun HapiSettingsScreen(
             }
         }
 
-        statusMessage?.let { msg ->
+        if (pairing == null) statusMessage?.let { msg ->
             Surface(
                 color = if (statusIsError) tokens.errorContainer else tokens.primaryContainer.copy(alpha = 0.72f),
                 shape = tokens.cardShape,

@@ -23,7 +23,12 @@ class HapiPlugin : ThetaPlugin {
             ctx.register(tool)
         }
         ctx.register(HapiSettingsPage(configStore, hapiClient, ctx.appContext))
-        ctx.register(HapiExternalSessionGroup(hapiClient, ctx.appContext))
+        val sessions: ExternalSessionGroup = try {
+            NativeHapiSessions(hapiClient, ctx.appContext)
+        } catch (_: NoClassDefFoundError) {
+            HapiExternalSessionGroup(hapiClient, ctx.appContext)
+        }
+        ctx.register(sessions)
         ctx.onCleanup {
             hapiClient.clearAuthCache()
         }
@@ -50,7 +55,7 @@ internal class HapiSettingsPage(
     }
 }
 
-internal class HapiExternalSessionGroup(
+internal open class HapiExternalSessionGroup(
     private val client: HapiClient,
     private val appContext: Context? = null,
 ) : ExternalSessionGroup {

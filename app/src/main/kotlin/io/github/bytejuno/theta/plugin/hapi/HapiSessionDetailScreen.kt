@@ -1,5 +1,12 @@
 package io.github.bytejuno.theta.plugin.hapi
 
+import io.github.bytejuno.thetacore.sdk.RemoteActionIcon
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.runtime.rememberUpdatedState
+import io.github.bytejuno.thetacore.sdk.RemoteChatAction
+import io.github.bytejuno.thetacore.sdk.RemoteConversation
+import io.github.bytejuno.thetacore.sdk.RemoteConversationActions
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
@@ -146,24 +153,37 @@ private fun formatHapiTime(epochMs: Long): String {
 private fun formatScheduleLabel(epochMs: Long): String =
     SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(epochMs))
 
+@Composable
+internal fun HapiSessionDetailScreen(sessionId: String, client: HapiClient, onBack: () -> Unit) {
+    val native = LocalHapiHost.current
+    var selected by remember(client, sessionId) { mutableStateOf(sessionId) }
+    androidx.compose.runtime.key(client, selected) {
+        HapiSessionContent(selected, client, onBack) { id ->
+            if (native != null) native.select(id) else selected = id
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun HapiSessionDetailScreen(
-    sessionId: String,
+private fun HapiSessionContent(
+    currentSessionId: String,
     client: HapiClient,
     onBack: () -> Unit,
+    select: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val tokens = ThetaUi.tokens
     val isDark = tokens.isDark
     val canvasColor = tokens.canvas
     val appContext = LocalContext.current.applicationContext
-
-    var currentSessionId by remember(sessionId) { mutableStateOf(sessionId) }
-    var useWebView by remember { mutableStateOf(runCatching { client.preferWebView() }.getOrDefault(false)) }
+    val native = LocalHapiHost.current
+    var webRequested by remember { mutableStateOf(runCatching { client.preferWebView() }.getOrDefault(false)) }
     var webOpenTerminal by remember(currentSessionId) { mutableStateOf(false) }
 
     var session by remember(currentSessionId) { mutableStateOf<HapiSession?>(null) }
+    // A WebView can submit actions itself. Never attach it until the matching lock is known.
+    val useWebView = webRequested && session.allowsWeb(currentSessionId)
     var messages by remember(currentSessionId) { mutableStateOf<List<HapiMessage>>(emptyList()) }
     var hasMore by remember(currentSessionId) { mutableStateOf(false) }
     var nextBeforeSeq by remember(currentSessionId) { mutableStateOf<Long?>(null) }
@@ -174,9 +194,10 @@ internal fun HapiSessionDetailScreen(
     var busy by remember(currentSessionId) { mutableStateOf(false) }
     var error by remember(currentSessionId) { mutableStateOf<String?>(null) }
     var toastBanner by remember(currentSessionId) { mutableStateOf<String?>(null) }
-    var draft by remember(currentSessionId) { mutableStateOf("") }
-    var deliveryMode by remember { mutableStateOf("default") } // default | queue | steer
-    var scheduledAt by remember(currentSessionId) { mutableStateOf<Long?>(null) }
+    val saved = remember(currentSessionId) { client.draftFor(currentSessionId) }
+    var draft by saved.text
+    var deliveryMode by saved.delivery
+    var scheduledAt by saved.schedule
     var sseConnected by remember(currentSessionId) { mutableStateOf(false) }
     var webRefreshSeq by remember(currentSessionId) { mutableIntStateOf(0) }
 
@@ -184,7 +205,7 @@ internal fun HapiSessionDetailScreen(
     var showSessionSheet by remember { mutableStateOf(false) }
     var showConfigSheet by remember { mutableStateOf(false) }
     var showFilesOverlay by remember { mutableStateOf(false) }
-    var selectedToolIndex by remember { mutableStateOf<Int?>(null) }
+    var selectedToolId by remember(currentSessionId) { mutableStateOf<String?>(null) }
     var showScratchlist by remember { mutableStateOf(false) }
     var showSchedulePicker by remember { mutableStateOf(false) }
 
@@ -210,11 +231,17 @@ internal fun HapiSessionDetailScreen(
         }
         val next = if (terminal) true else !useWebView
         webOpenTerminal = terminal && next
-        useWebView = next
-        runCatching { client.setPreferWebView(next) }
+        webRequested = next
+        if (!terminal && native == null) runCatching { client.setPreferWebView(next) }
     }
 
+    var revision by remember(currentSessionId) { mutableIntStateOf(0) }
+    var patchRevision by remember(currentSessionId) { mutableIntStateOf(0) }
     fun reloadNative(silent: Boolean = false) {
+        val id = currentSessionId
+        val request = ++revision
+        val initialPatch = patchRevision
+        val initialMessages = messages
         scope.launch {
             if (!silent) {
                 loading = true
@@ -222,7 +249,10 @@ internal fun HapiSessionDetailScreen(
             }
             try {
                 val page = client.listMessagesPage(currentSessionId, limit = 60, maxCharsPerMessage = 12_000)
-                messages = if (silent && messages.isNotEmpty() && !page.reset) {
+                if (request != revision || currentSessionId != id || !isActive) return@launch
+                messages = if (messages !== initialMessages) {
+                    mergeHapiMessages(page.messages, messages)
+                } else if (silent && messages.isNotEmpty() && !page.reset) {
                     mergeHapiMessages(messages, page.messages)
                 } else {
                     page.messages
@@ -234,17 +264,24 @@ internal fun HapiSessionDetailScreen(
                 }
                 val fetchedSession = runCatching { client.getSession(currentSessionId) }.getOrNull()
                     ?: runCatching { client.listSessions(activeOnly = false, limit = 60).firstOrNull { it.id == currentSessionId } }.getOrNull()
-                if (fetchedSession != null) session = fetchedSession
+                if (request != revision || currentSessionId != id || !isActive) return@launch
+                if (patchRevision == initialPatch) {
+                    val fresh = fetchedSession?.takeIf { it.id == id }
+                    if (fresh != null || !silent) session = fresh
+                }
+                if (session == null) error(HapiL10n.tr("会话不可用", "Session unavailable", appContext))
                 error = null
             } catch (e: Exception) {
-                if (!silent) error = e.message ?: HapiL10n.tr("无法加载 HAPI 会话", "Failed to load HAPI session", appContext)
+                if (request == revision && (!silent || session == null)) error = e.message ?: HapiL10n.tr("无法加载 HAPI 会话", "Failed to load HAPI session", appContext)
             } finally {
-                if (!silent) loading = false
+                if (request == revision) loading = false
             }
         }
     }
 
     fun loadOlder() {
+        val id = currentSessionId
+        val owner = revision
         val bSeq = nextBeforeSeq ?: return
         val bAt = nextBeforeAt ?: return
         if (loadingOlder) return
@@ -258,6 +295,7 @@ internal fun HapiSessionDetailScreen(
                     beforeAt = bAt,
                     maxCharsPerMessage = 12_000,
                 )
+                if (!isActive || currentSessionId != id || revision != owner) return@launch
                 messages = mergeHapiMessages(page.messages, messages)
                 hasMore = page.hasMore && page.nextBeforeSeq != bSeq
                 nextBeforeSeq = page.nextBeforeSeq
@@ -271,6 +309,7 @@ internal fun HapiSessionDetailScreen(
     }
 
     fun loadScratchlist() {
+        if (native != null && session?.canChat != true) return
         scope.launch {
             scratchBusy = true
             scratchlist = runCatching { client.listScratchlist(currentSessionId) }.getOrDefault(scratchlist)
@@ -285,8 +324,6 @@ internal fun HapiSessionDetailScreen(
                 slashCommands = runCatching { client.listSlashCommands(currentSessionId) }.getOrDefault(emptyList())
                 skills = runCatching { client.listSkills(currentSessionId) }.getOrDefault(emptyList())
             }
-        } else {
-            runCatching { client.getSession(currentSessionId) }.onSuccess { session = it }
         }
     }
 
@@ -297,12 +334,8 @@ internal fun HapiSessionDetailScreen(
         }
     }
 
-    // Primary real-time SSE stream in Native mode
-    LaunchedEffect(currentSessionId, useWebView) {
-        if (useWebView) {
-            sseConnected = false
-            return@LaunchedEffect
-        }
+    // Keep watching locks and removal events while a WebView or terminal is visible.
+    LaunchedEffect(currentSessionId) {
         sseClient.streamSession(currentSessionId).collect { event ->
             when (event) {
                 is HapiSseEvent.Connected -> {
@@ -313,11 +346,12 @@ internal fun HapiSessionDetailScreen(
                 is HapiSseEvent.Disconnected -> sseConnected = false
                 is HapiSseEvent.SessionUpdated -> {
                     if (event.sessionId == currentSessionId) {
+                        patchRevision++
                         val cur = session
                         session = if (cur != null) {
                             HapiJsonParser.applySessionPatch(cur, event.patch)
                         } else {
-                            runCatching { client.getSession(currentSessionId) }.getOrNull()
+                            runCatching { client.getSession(currentSessionId) }.getOrNull()?.takeIf { it.id == currentSessionId }
                         }
                     }
                 }
@@ -345,7 +379,16 @@ internal fun HapiSessionDetailScreen(
                 is HapiSseEvent.MessagesInvalidated -> {
                     if (event.sessionId == currentSessionId) reloadNative(silent = true)
                 }
+                is HapiSseEvent.SessionRemoved -> if (event.sessionId == currentSessionId) {
+                    revision++
+                    patchRevision++
+                    session = null
+                    messages = emptyList()
+                    loading = false
+                    onBack()
+                }
                 is HapiSseEvent.Toast -> {
+                    if (event.sessionId != null && event.sessionId != currentSessionId) return@collect
                     val txt = listOf(event.title, event.body).filter { it.isNotBlank() }.joinToString(" · ")
                     if (txt.isNotBlank()) toastBanner = txt
                 }
@@ -357,10 +400,18 @@ internal fun HapiSessionDetailScreen(
     // Automatic polling fallback ONLY when SSE is disconnected while session is live
     val isLive = session?.active == true || session?.thinking == true
     LaunchedEffect(currentSessionId, useWebView, isLive, sseConnected) {
-        if (useWebView || sseConnected || !isLive) return@LaunchedEffect
+        if (sseConnected || (!isLive && !useWebView)) return@LaunchedEffect
         while (isActive) {
             delay(3_500L)
-            reloadNative(silent = true)
+            if (!useWebView) reloadNative(silent = true)
+            else {
+                val before = patchRevision
+                val latest = runCatching { client.getSession(currentSessionId) }.getOrNull()
+                if (isActive && before == patchRevision) {
+                    if (!latest.allowsWeb(currentSessionId)) webRequested = false
+                    session = latest?.takeIf { it.id == currentSessionId }
+                }
+            }
         }
     }
 
@@ -368,12 +419,25 @@ internal fun HapiSessionDetailScreen(
     val allTools = remember(richTimeline) { collectTimelineTools(richTimeline) }
     val contextUsage = remember(messages, session) { HapiJsonParser.extractContextUsage(messages, session) }
     val queuedMessages = remember(messages) { HapiJsonParser.extractQueuedMessages(messages) }
+    // A lock received while a sheet is open also invalidates its mutation callbacks.
+    LaunchedEffect(session?.canChat) {
+        if (session?.canChat == false) {
+            webRequested = false
+            webOpenTerminal = false
+        }
+        if (native != null && session?.canChat != true) {
+            showConfigSheet = false
+            showSchedulePicker = false
+            showScratchlist = false
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(canvasColor)
-            .imePadding(),
+            .then(if (native == null) Modifier.imePadding()
+                else if (showFilesOverlay || useWebView) Modifier.systemBarsPadding().imePadding() else Modifier),
     ) {
         if (showFilesOverlay) {
             HapiFilesScreen(
@@ -388,7 +452,7 @@ internal fun HapiSessionDetailScreen(
                 HapiWebMinimalBar(
                     isDark = isDark,
                     isTerminal = webOpenTerminal,
-                    onBack = onBack,
+                    onBack = if (native == null) onBack else ({ webRequested = false }),
                     onSwitchNative = { toggleMode(terminal = false) },
                     onToggleTerminal = { webOpenTerminal = !webOpenTerminal },
                     onRefresh = { webRefreshSeq++ },
@@ -433,7 +497,7 @@ internal fun HapiSessionDetailScreen(
                 onOpenConfigSheet = { showConfigSheet = true },
                 onOpenFiles = { showFilesOverlay = true },
                 onSwitchWeb = { terminal -> toggleMode(terminal = terminal) },
-                onOpenToolDetail = { idx -> selectedToolIndex = idx },
+                onOpenToolDetail = { idx -> selectedToolId = allTools.getOrNull(idx)?.id },
                 onRefresh = { reloadNative(silent = false) },
                 onLoadOlder = { loadOlder() },
                 onDraftChange = { draft = it },
@@ -450,12 +514,12 @@ internal fun HapiSessionDetailScreen(
                 },
                 onSaveScratchDraft = {
                     val text = draft.trim()
-                    if (text.isNotEmpty()) {
+                    if (text.isNotEmpty() && (native == null || session?.canChat == true)) {
                         scope.launch {
                             scratchBusy = true
                             runCatching { client.createScratchlistEntry(currentSessionId, text) }
                                 .onSuccess {
-                                    draft = ""
+                                    if (draft.trim() == text) draft = ""
                                     loadScratchlist()
                                 }
                                 .onFailure { error = it.message }
@@ -468,7 +532,7 @@ internal fun HapiSessionDetailScreen(
                     showScratchlist = false
                 },
                 onDeleteScratch = { entry ->
-                    scope.launch {
+                    if (native == null || session?.canChat == true) scope.launch {
                         runCatching { client.deleteScratchlistEntry(currentSessionId, entry.entryId) }
                         loadScratchlist()
                     }
@@ -479,7 +543,7 @@ internal fun HapiSessionDetailScreen(
                 onErrorChange = { error = it },
                 onReload = { reloadNative(silent = false) },
                 onSessionSwitched = { nextId ->
-                    if (nextId != currentSessionId) currentSessionId = nextId
+                    if (nextId != currentSessionId) select(nextId)
                     else reloadNative(silent = false)
                 },
                 onToast = { toastBanner = it },
@@ -494,12 +558,12 @@ internal fun HapiSessionDetailScreen(
             onDismiss = { showSessionSheet = false },
             onSelectSession = { pickedId ->
                 showSessionSheet = false
-                if (pickedId != currentSessionId) currentSessionId = pickedId
+                if (pickedId != currentSessionId) select(pickedId)
             },
         )
     }
 
-    if (showConfigSheet && session != null) {
+    if (showConfigSheet && session != null && (native == null || session?.canChat == true)) {
         HapiSessionConfigSheet(
             session = session!!,
             client = client,
@@ -508,7 +572,7 @@ internal fun HapiSessionDetailScreen(
             onSessionChanged = { nextId ->
                 if (nextId != currentSessionId) {
                     showConfigSheet = false
-                    currentSessionId = nextId
+                    select(nextId)
                 } else {
                     reloadNative(silent = true)
                 }
@@ -520,16 +584,16 @@ internal fun HapiSessionDetailScreen(
         )
     }
 
-    selectedToolIndex?.let { idx ->
+    selectedToolId?.let { id -> allTools.indexOfFirst { it.id == id } }?.takeIf { it >= 0 }?.let { idx ->
         HapiToolDetailSheet(
             tools = allTools,
             initialIndex = idx,
             isDark = isDark,
-            onDismiss = { selectedToolIndex = null },
+            onDismiss = { selectedToolId = null },
         )
     }
 
-    if (showSchedulePicker) {
+    if (showSchedulePicker && (native == null || session?.canChat == true)) {
         HapiScheduleSendDialog(
             currentScheduledAt = scheduledAt,
             onDismiss = { showSchedulePicker = false },
@@ -694,6 +758,216 @@ private fun HapiNativeShell(
     val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
     val appContext = LocalContext.current.applicationContext
+    val native = LocalHapiHost.current
+    val currentSession by rememberUpdatedState(session)
+    @Composable
+    fun HapiComposerExtras() {
+        val hairline = colors.outlineVariant.copy(alpha = 0.35f)
+        // Queued & scheduled messages bar
+        if (queuedMessages.isNotEmpty()) {
+            HapiQueuedMessagesBar(
+                items = queuedMessages,
+                isDark = isDark,
+                onSteer = { qm ->
+                    scope.launch {
+                        runCatching {
+                            check(native == null || currentSession?.let { it.id == sessionId && it.canChat } == true)
+                            client.steerQueuedMessage(sessionId, qm.id)
+                        }
+                            .onSuccess { onToast(HapiL10n.tr("已插话", "Steered", appContext)); onReload() }
+                            .onFailure { onErrorChange(it.message) }
+                    }
+                },
+                onCancel = { qm ->
+                    scope.launch {
+                        runCatching {
+                            check(native == null || currentSession?.let { it.id == sessionId && it.canChat } == true)
+                            client.cancelQueuedMessage(sessionId, qm.id)
+                        }
+                            .onSuccess { onReload() }
+                            .onFailure { onErrorChange(it.message) }
+                    }
+                },
+            )
+        }
+
+        // Scratchlist drawer
+        if (showScratchlist) {
+            HapiScratchlistDrawer(
+                entries = scratchlist,
+                busy = scratchBusy,
+                canSaveDraft = draft.isNotBlank(),
+                isDark = isDark,
+                onSaveDraft = onSaveScratchDraft,
+                onTake = onTakeScratch,
+                onDelete = onDeleteScratch,
+                onClose = onToggleScratchlist,
+            )
+        }
+
+        // Slash command / $ skill autocomplete popup
+        val autocomplete = remember(draft, slashCommands, skills) {
+            when {
+                draft.startsWith("/") && !draft.contains(' ') -> {
+                    val prefix = draft.removePrefix("/").lowercase()
+                    val list = slashCommands.ifEmpty {
+                        listOf(
+                            HapiSlashCommand("help", HapiL10n.tr("查看帮助", "Help", appContext)),
+                            HapiSlashCommand("compact", HapiL10n.tr("压缩上下文", "Compact context", appContext)),
+                            HapiSlashCommand("clear", HapiL10n.tr("清空当前对话", "Clear conversation", appContext)),
+                        )
+                    }
+                    "/" to list.filter { it.name.lowercase().startsWith(prefix) }.take(6)
+                }
+                draft.startsWith("$") && !draft.contains(' ') -> {
+                    val prefix = draft.removePrefix("$").lowercase()
+                    "$" to skills.filter { it.name.lowercase().startsWith(prefix) }.take(6)
+                }
+                else -> null
+            }
+        }
+        if (autocomplete != null && autocomplete.second.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = thetaCardColor(isDark, colors.surfaceContainerLow, colors.surfaceContainerLowest),
+                border = BorderStroke(ThetaHairline, hairline),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                    autocomplete.second.forEach { cmd ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onDraftChange("${autocomplete.first}${cmd.name} ") }
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "${autocomplete.first}${cmd.name}",
+                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                                color = colors.primary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (cmd.description.isNotBlank()) {
+                                Text(
+                                    text = cmd.description,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+    }
+
+    if (native != null) {
+        val writable = session?.id == sessionId && session.canChat
+        val rows = remember(timeline) { timeline.toNativeMessages(onOpenToolDetail) }
+        fun label(zh: String, en: String) = HapiL10n.tr(zh, en, appContext)
+        val approvals = remember(session?.pendingPermissions) {
+            session?.pendingPermissions.orEmpty().map { permission ->
+                permission.nativeApproval(::label) { decision, answers ->
+                    val now = currentSession
+                    check(now?.id == sessionId && now.canChat && permission in now.pendingPermissions)
+                    client.respondPermission(sessionId, permission.requestId, decision, answers,
+                        instanceId = permission.instanceId)
+                    onReload()
+                }
+            }
+        }
+        val mode = when (deliveryMode) {
+            "queue" -> label("排队", "Queue")
+            "steer" -> label("插话", "Steer")
+            else -> label("默认发送", "Default delivery")
+        }
+        fun control(reopen: Boolean) {
+            val now = currentSession ?: return
+            if (now.id != sessionId || now.readOnly || busy || loading) return
+            if (if (reopen) !now.archived else !now.terminalOwned) return
+            onBusyChange(true)
+            scope.launch {
+                try {
+                    if (reopen) onSessionSwitched(client.reopenSession(sessionId))
+                    else {
+                        client.switchToRemote(sessionId)
+                        onReload()
+                    }
+                } catch (e: Exception) {
+                    onErrorChange(e.message)
+                } finally {
+                    onBusyChange(false)
+                }
+            }
+        }
+        native.Conversation(
+            RemoteConversation(
+                sessionId, session?.name.orEmpty().ifBlank { "HAPI" }, session?.agent.orEmpty(),
+                rows, approvals, loading, session?.thinking == true, busy || scratchBusy, session?.readOnly != false,
+                notice = listOfNotNull(toastBanner, session?.waitingReason,
+                    scheduledAt?.let { formatScheduleLabel(it) } ?: mode.takeIf { deliveryMode != "default" })
+                    .joinToString(" · "),
+                error = error.orEmpty(), model = session?.model.orEmpty(), draft = draft,
+                details = listOfNotNull(session?.host, session?.path, session?.reasoningEffort,
+                    session?.permissionMode, contextUsage?.let { "${it.first} / ${it.second}" },
+                    if (sseConnected) "SSE" else label("未连接实时流", "Stream offline")),
+            ),
+            RemoteConversationActions(
+                edit = onDraftChange,
+                send = { text ->
+                    val target = deliverHapi(sessionId, { currentSession }, { client.resumeSession(it) }, client::getSession) {
+                        client.sendMessage(it, text.trim(), deliveryMode = deliveryMode.takeIf { it != "default" },
+                            resumeIfInactive = false, scheduledAt = scheduledAt)
+                    }
+                    if (draft == text) onDraftChange("")
+                    if (scheduledAt != null) {
+                        onClearSchedule()
+                        onToast(label("已安排定时发送", "Scheduled"))
+                    }
+                    onSessionSwitched(target)
+                },
+                stop = {
+                    val now = currentSession
+                    check(now?.id == sessionId && now.canChat && now.thinking)
+                    client.abortSession(sessionId)
+                    onReload()
+                },
+                refresh = onRefresh, older = onLoadOlder.takeIf { hasMore && !loadingOlder },
+                configure = onOpenConfigSheet,
+                requestControl = when {
+                    session == null || session.readOnly -> null
+                    session.archived -> RemoteChatAction(label("重新打开会话", "Reopen session")) { control(true) }
+                    session.terminalOwned -> RemoteChatAction(label("接管到远程控制", "Take remote control")) { control(false) }
+                    else -> null
+                },
+                shortcuts = buildList {
+                    add(RemoteChatAction(label("全部会话", "All sessions"), writes = false,
+                        icon = RemoteActionIcon.SESSIONS, invoke = onOpenSessionSheet))
+                    add(RemoteChatAction(label("文件与改动", "Files and changes"), writes = false,
+                        icon = RemoteActionIcon.FILES, invoke = onOpenFiles))
+                    add(RemoteChatAction(mode, true, RemoteActionIcon.DELIVERY, onCycleDeliveryMode))
+                    add(RemoteChatAction(label("草稿列表", "Scratchlist"), true, RemoteActionIcon.DRAFTS, onToggleScratchlist))
+                    add(RemoteChatAction(label("定时发送", "Schedule"), true, RemoteActionIcon.SCHEDULE, onOpenSchedule))
+                    if (scheduledAt != null) add(RemoteChatAction(label("取消定时", "Clear schedule"), true, RemoteActionIcon.CLEAR, onClearSchedule))
+                    add(RemoteChatAction(label("终端", "Terminal"), true, RemoteActionIcon.TERMINAL) { onSwitchWeb(true) })
+                    add(RemoteChatAction("HAPI Web", true, RemoteActionIcon.WEB) { onSwitchWeb(false) })
+                },
+            ),
+        ) {
+            if (writable && !loading && !busy && (queuedMessages.isNotEmpty() || showScratchlist ||
+                    draft.startsWith("/") || draft.startsWith("$"))) {
+                Column(Modifier.fillMaxWidth().heightIn(max = 208.dp).verticalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp)) { HapiComposerExtras() }
+            }
+        }
+        return
+    }
     val listState = rememberLazyListState()
 
     val toolGlobalIndexMap = remember(allTools) {
@@ -1101,101 +1375,7 @@ private fun HapiNativeShell(
                 }
             }
 
-            // Queued & scheduled messages bar
-            if (queuedMessages.isNotEmpty()) {
-                HapiQueuedMessagesBar(
-                    items = queuedMessages,
-                    isDark = isDark,
-                    onSteer = { qm ->
-                        scope.launch {
-                            runCatching { client.steerQueuedMessage(sessionId, qm.id) }
-                                .onSuccess { onToast(HapiL10n.tr("已插话", "Steered", appContext)); onReload() }
-                                .onFailure { onErrorChange(it.message) }
-                        }
-                    },
-                    onCancel = { qm ->
-                        scope.launch {
-                            runCatching { client.cancelQueuedMessage(sessionId, qm.id) }
-                                .onSuccess { onReload() }
-                                .onFailure { onErrorChange(it.message) }
-                        }
-                    },
-                )
-            }
-
-            // Scratchlist drawer
-            if (showScratchlist) {
-                HapiScratchlistDrawer(
-                    entries = scratchlist,
-                    busy = scratchBusy,
-                    canSaveDraft = draft.isNotBlank(),
-                    isDark = isDark,
-                    onSaveDraft = onSaveScratchDraft,
-                    onTake = onTakeScratch,
-                    onDelete = onDeleteScratch,
-                    onClose = onToggleScratchlist,
-                )
-            }
-
-            // Slash command / $ skill autocomplete popup
-            val autocomplete = remember(draft, slashCommands, skills) {
-                when {
-                    draft.startsWith("/") && !draft.contains(' ') -> {
-                        val prefix = draft.removePrefix("/").lowercase()
-                        val list = slashCommands.ifEmpty {
-                            listOf(
-                                HapiSlashCommand("help", HapiL10n.tr("查看帮助", "Help", appContext)),
-                                HapiSlashCommand("compact", HapiL10n.tr("压缩上下文", "Compact context", appContext)),
-                                HapiSlashCommand("clear", HapiL10n.tr("清空当前对话", "Clear conversation", appContext)),
-                            )
-                        }
-                        "/" to list.filter { it.name.lowercase().startsWith(prefix) }.take(6)
-                    }
-                    draft.startsWith("$") && !draft.contains(' ') -> {
-                        val prefix = draft.removePrefix("$").lowercase()
-                        "$" to skills.filter { it.name.lowercase().startsWith(prefix) }.take(6)
-                    }
-                    else -> null
-                }
-            }
-            if (autocomplete != null && autocomplete.second.isNotEmpty()) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = thetaCardColor(isDark, colors.surfaceContainerLow, colors.surfaceContainerLowest),
-                    border = BorderStroke(ThetaHairline, hairline),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                        autocomplete.second.forEach { cmd ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onDraftChange("${autocomplete.first}${cmd.name} ") }
-                                    .padding(horizontal = 14.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = "${autocomplete.first}${cmd.name}",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                                    color = colors.primary,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                if (cmd.description.isNotBlank()) {
-                                    Text(
-                                        text = cmd.description,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            HapiComposerExtras()
 
             // Official-style Floating Composer Cabin (iphone-chat.webp)
             HapiFloatingComposerCabin(

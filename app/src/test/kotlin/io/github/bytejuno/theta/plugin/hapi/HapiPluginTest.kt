@@ -30,6 +30,33 @@ class HapiPluginTest {
         }
     }
 
+    @Test
+    fun pairingChecksTheNewHubBeforeReplacingTheExistingAccount() = runTest {
+        val store = HapiConfigStore(MemoryStore(), MemoryStore())
+        val old = store.save("https://old.example.com", false, "/old", "previous-token")
+        val client = HapiClient(store)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/auth") { exchange ->
+            val ok = exchange.requestBody.bufferedReader().use { it.readText() }.contains("accepted-token")
+            val reply = (if (ok) """{"token":"test-jwt"}""" else "{}").toByteArray()
+            exchange.sendResponseHeaders(if (ok) 200 else 401, reply.size.toLong())
+            exchange.responseBody.use { it.write(reply) }
+        }
+        server.start()
+        try {
+            val url = "http://127.0.0.1:" + server.address.port
+            assertTrue(runCatching { client.connectPair(HapiPairing(url, "rejected"), "") }.isFailure)
+            assertEquals(old, store.load())
+            assertEquals("previous-token", store.accessToken())
+            client.connectPair(HapiPairing(url, "accepted-token"), "")
+            assertEquals(url, store.load().serverUrl)
+            assertEquals("accepted-token", store.accessToken())
+            assertEquals(url to "test-jwt", client.resolveAuth())
+        } finally {
+            server.stop(0)
+        }
+    }
+
     private fun testEnv(): ToolEnv = ToolEnv(
         runId = "run-1",
         sessionId = "sess-1",
@@ -149,6 +176,8 @@ class HapiPluginTest {
                             200,
                             """{"type":"success","sessionId":"s-new"}""",
                         )
+                        path == "/api/sessions/s-new" && method == "GET" ->
+                            respond(ex, 200, """{"session":{"id":"s-new","active":true}}""")
                         path == "/api/sessions/s-new/messages" && method == "POST" -> {
                             sentMessages += readBody(ex)
                             respond(ex, 200, """{"ok":true}""")
@@ -526,6 +555,41 @@ class HapiPluginTest {
     }
 
     @Test
+    fun readOnlyWrongTargetAndReplacedApprovalNeverReachMutationEndpoints() = runTest {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val writes = java.util.concurrent.atomic.AtomicInteger()
+        server.createContext("/") { ex ->
+            val body = when {
+                ex.requestURI.path == "/api/auth" -> """{"token":"jwt-test"}"""
+                ex.requestMethod != "GET" -> { writes.incrementAndGet(); """{"ok":true}""" }
+                ex.requestURI.path == "/api/sessions/wrong" -> """{"session":{"id":"other","active":true}}"""
+                ex.requestURI.path == "/api/sessions/new" ->
+                    """{"session":{"id":"new","active":true,"agentState":{"requests":{"r":{"tool":"test","instanceId":"fresh"}}}}}"""
+                else -> """{"session":{"id":"locked","active":true,"readOnly":true}}"""
+            }.toByteArray(StandardCharsets.UTF_8)
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val store = HapiConfigStore(MemoryStore(), MemoryStore())
+            store.save("127.0.0.1:${server.address.port}", false, "/w", "test")
+            val client = HapiClient(store)
+            assertTrue(runCatching { client.sendMessage("locked", "x") }.isFailure)
+            assertTrue(runCatching { client.sendMessage("wrong", "x") }.isFailure)
+            assertTrue(runCatching { client.setSessionModel("locked", "m") }.isFailure)
+            assertTrue(runCatching { client.createScratchlistEntry("locked", "x") }.isFailure)
+            assertTrue(runCatching { client.switchToRemote("locked") }.isFailure)
+            assertTrue(runCatching { client.reopenSession("locked") }.isFailure)
+            assertTrue(runCatching { client.abortSession("locked") }.isFailure)
+            assertTrue(runCatching { client.respondPermission("new", "r", "approved", instanceId = "old") }.isFailure)
+            assertEquals(0, writes.get())
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun extendedRestEndpointsAndNewToolsWorkAgainstMockHub() = runTest {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         fun respond(ex: com.sun.net.httpserver.HttpExchange, code: Int, body: String) {
@@ -550,6 +614,8 @@ class HapiPluginTest {
                 path == "/api/sessions/s1/file" -> respond(ex, 200, """{"success":true,"content":"$b64Content","size":12}""")
                 path == "/api/sessions/s1/directory" -> respond(ex, 200, """{"success":true,"entries":[{"name":"src","type":"directory"}]}""")
                 path == "/api/sessions/s1/files" -> respond(ex, 200, """{"success":true,"files":[{"fileName":"a.kt","filePath":"src/a.kt","fullPath":"/w/src/a.kt","size":12}]}""")
+                path == "/api/sessions/s1" && method == "GET" ->
+                    respond(ex, 200, """{"session":{"id":"s1","active":true}}""")
                 path == "/api/sessions/s1" && method == "PATCH" -> respond(ex, 200, """{"ok":true}""")
                 path == "/api/sessions/s1/pin" && method == "PUT" -> respond(ex, 200, """{"ok":true}""")
                 path == "/api/sessions/s1/archive" && method == "POST" -> respond(ex, 200, """{"ok":true}""")

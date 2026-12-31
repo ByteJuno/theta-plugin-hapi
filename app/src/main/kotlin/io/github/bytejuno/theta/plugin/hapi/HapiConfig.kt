@@ -11,6 +11,7 @@ internal data class HapiSettings(
     val autoLogin: Boolean = false,
     val defaultDirectory: String = "",
     val hasAccessToken: Boolean = false,
+    val sessionDisplayLimit: Int = HapiConfigStore.DEFAULT_SESSION_DISPLAY_LIMIT,
 )
 
 internal object HapiUrlPolicy {
@@ -137,6 +138,7 @@ internal class HapiConfigStore(
         autoLogin = prefs.get(KEY_AUTO_LOGIN) == "true",
         defaultDirectory = prefs.get(KEY_DEFAULT_DIR).orEmpty(),
         hasAccessToken = !secrets.get(KEY_ACCESS_TOKEN).isNullOrBlank(),
+        sessionDisplayLimit = sessionDisplayLimit(),
     )
 
     fun accessToken(): String? = secrets.get(KEY_ACCESS_TOKEN)?.trim()?.takeIf { it.isNotEmpty() }
@@ -147,17 +149,31 @@ internal class HapiConfigStore(
         prefs.put(KEY_PREFER_WEB, if (value) "true" else "false")
     }
 
+    fun sessionDisplayLimit(): Int =
+        prefs.get(KEY_SESSION_DISPLAY_LIMIT)?.toIntOrNull()?.let(::clampSessionDisplayLimit)
+            ?: DEFAULT_SESSION_DISPLAY_LIMIT
+
+    fun setSessionDisplayLimit(limit: Int): Int {
+        val clamped = clampSessionDisplayLimit(limit)
+        prefs.put(KEY_SESSION_DISPLAY_LIMIT, clamped.toString())
+        return clamped
+    }
+
     fun save(
         serverUrl: String,
         autoLogin: Boolean,
         defaultDirectory: String,
         newAccessToken: String?,
         clearAccessToken: Boolean = false,
+        sessionDisplayLimit: Int? = null,
     ): HapiSettings {
         val normalizedUrl = if (serverUrl.isBlank()) "" else HapiUrlPolicy.normalize(serverUrl)
         prefs.put(KEY_SERVER_URL, normalizedUrl.ifEmpty { null })
         prefs.put(KEY_AUTO_LOGIN, if (autoLogin) "true" else "false")
         prefs.put(KEY_DEFAULT_DIR, defaultDirectory.trim().ifEmpty { null })
+        if (sessionDisplayLimit != null) {
+            prefs.put(KEY_SESSION_DISPLAY_LIMIT, clampSessionDisplayLimit(sessionDisplayLimit).toString())
+        }
         when {
             clearAccessToken -> secrets.remove(KEY_ACCESS_TOKEN)
             !newAccessToken.isNullOrBlank() -> secrets.put(KEY_ACCESS_TOKEN, newAccessToken.trim())
@@ -172,5 +188,12 @@ internal class HapiConfigStore(
         const val KEY_DEFAULT_DIR = "default_directory"
         const val KEY_ACCESS_TOKEN = "access_token"
         const val KEY_PREFER_WEB = "prefer_web_view"
+        const val KEY_SESSION_DISPLAY_LIMIT = "session_display_limit"
+        const val MIN_SESSION_DISPLAY_LIMIT = 1
+        const val MAX_SESSION_DISPLAY_LIMIT = 200
+        const val DEFAULT_SESSION_DISPLAY_LIMIT = 25
+
+        fun clampSessionDisplayLimit(value: Int): Int =
+            value.coerceIn(MIN_SESSION_DISPLAY_LIMIT, MAX_SESSION_DISPLAY_LIMIT)
     }
 }

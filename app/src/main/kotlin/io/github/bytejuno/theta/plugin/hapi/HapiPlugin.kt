@@ -57,8 +57,9 @@ internal class HapiExternalSessionGroup(
     override val id = "hapi_sessions"
     override val groupTitle: String get() = "HAPI"
 
-    override suspend fun loadSessions(): List<ExternalSessionItem> =
-        HapiJsonParser.sortSessionsOfficial(client.listSessions(activeOnly = false, limit = 25)).map { s ->
+    override suspend fun loadSessions(): List<ExternalSessionItem> {
+        val limit = client.sessionDisplayLimit()
+        return HapiJsonParser.sortSessionsOfficial(client.listSessions(activeOnly = false, limit = limit)).map { s ->
             val shortPath = s.path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { s.path }
             val prefix = when {
                 s.globalPinned -> "★ "
@@ -85,6 +86,7 @@ internal class HapiExternalSessionGroup(
                 active = s.active || s.thinking,
             )
         }
+    }
 
     @Composable
     override fun SessionDetail(sessionId: String, onBack: () -> Unit) {

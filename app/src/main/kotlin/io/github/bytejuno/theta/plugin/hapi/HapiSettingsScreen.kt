@@ -1,6 +1,7 @@
 package io.github.bytejuno.theta.plugin.hapi
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,7 +12,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -28,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,6 +68,8 @@ internal fun HapiSettingsScreen(
     var defaultDir by remember { mutableStateOf("") }
     var autoLogin by remember { mutableStateOf(false) }
     var preferWeb by remember { mutableStateOf(false) }
+    var sessionLimit by remember { mutableStateOf(HapiConfigStore.DEFAULT_SESSION_DISPLAY_LIMIT) }
+    var sessionLimitInput by remember { mutableStateOf(HapiConfigStore.DEFAULT_SESSION_DISPLAY_LIMIT.toString()) }
     var tokenInput by remember { mutableStateOf("") }
     var tokenVisible by remember { mutableStateOf(false) }
 
@@ -118,6 +124,8 @@ internal fun HapiSettingsScreen(
         defaultDir = loaded.defaultDirectory
         autoLogin = loaded.autoLogin
         preferWeb = webPref
+        sessionLimit = loaded.sessionDisplayLimit
+        sessionLimitInput = loaded.sessionDisplayLimit.toString()
         if (loaded.serverUrl.isNotBlank() && (loaded.hasAccessToken || loaded.autoLogin)) {
             refreshOverview(silentIfUnconfigured = true)
         }
@@ -246,11 +254,14 @@ internal fun HapiSettingsScreen(
                                         autoLogin = autoLogin,
                                         defaultDirectory = defaultDir,
                                         newAccessToken = tokenInput.ifBlank { null },
+                                        sessionDisplayLimit = sessionLimitInput.trim().toIntOrNull(),
                                     )
                                 }
                                 savedSettings = updated
                                 serverUrl = updated.serverUrl
                                 defaultDir = updated.defaultDirectory
+                                sessionLimit = updated.sessionDisplayLimit
+                                sessionLimitInput = updated.sessionDisplayLimit.toString()
                                 tokenInput = ""
                                 showStatus(HapiL10n.tr("配置已保存", "Settings saved", appContext))
                                 if (updated.serverUrl.isNotBlank() && (updated.hasAccessToken || updated.autoLogin)) {
@@ -280,8 +291,8 @@ internal fun HapiSettingsScreen(
             }
         }
 
-        // Section 2: Reading preference
-        ThetaSectionTitle(hapiUiTr("会话打开方式", "Session view mode"))
+        // Section 2: Display & reading preference
+        ThetaSectionTitle(hapiUiTr("会话显示与打开方式", "Session display & view mode"))
         ThetaCard {
             Column(
                 modifier = Modifier
@@ -313,6 +324,112 @@ internal fun HapiSettingsScreen(
                         runCatching { configStore.setPreferWebView(isWeb) }
                     },
                 )
+            }
+
+            ThetaDivider()
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = hapiUiTr("显示会话条数", "Displayed sessions"),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = tokens.onSurface,
+                    )
+                    ThetaStatusBadge(
+                        label = if (isZh) "最多 $sessionLimit 条" else "Up to $sessionLimit",
+                        positive = true,
+                    )
+                }
+                Text(
+                    text = hapiUiTr(
+                        "范围 1–200，作用于 Theta 侧边栏与 HAPI 会话列表",
+                        "Range 1–200, applied to Theta sidebar & HAPI session list",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(5, 10, 20, 25, 50, 100, 200).forEach { preset ->
+                        val selected = sessionLimit == preset
+                        Surface(
+                            onClick = {
+                                val applied = runCatching { configStore.setSessionDisplayLimit(preset) }
+                                    .getOrDefault(HapiConfigStore.clampSessionDisplayLimit(preset))
+                                sessionLimit = applied
+                                sessionLimitInput = applied.toString()
+                                savedSettings = savedSettings.copy(sessionDisplayLimit = applied)
+                                showStatus(
+                                    HapiL10n.tr(
+                                        "已设为最多显示 $applied 条会话",
+                                        "Session display limit set to $applied",
+                                        appContext,
+                                    ),
+                                )
+                            },
+                            shape = CircleShape,
+                            color = if (selected) tokens.primaryContainer else tokens.surfaceContainerHigh,
+                        ) {
+                            Text(
+                                text = preset.toString(),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) tokens.onPrimaryContainer else tokens.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ThetaTextField(
+                        value = sessionLimitInput,
+                        onValueChange = { raw ->
+                            sessionLimitInput = raw.filter(Char::isDigit).take(3)
+                        },
+                        label = { Text(hapiUiTr("自定义条数 (1–200)", "Custom limit (1–200)")) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                    )
+                    ThetaSecondaryButton(
+                        enabled = !busy && sessionLimitInput.toIntOrNull() != null,
+                        onClick = {
+                            val parsed = sessionLimitInput.toIntOrNull() ?: return@ThetaSecondaryButton
+                            val applied = runCatching { configStore.setSessionDisplayLimit(parsed) }
+                                .getOrDefault(HapiConfigStore.clampSessionDisplayLimit(parsed))
+                            sessionLimit = applied
+                            sessionLimitInput = applied.toString()
+                            savedSettings = savedSettings.copy(sessionDisplayLimit = applied)
+                            showStatus(
+                                HapiL10n.tr(
+                                    "已设为最多显示 $applied 条会话",
+                                    "Session display limit set to $applied",
+                                    appContext,
+                                ),
+                            )
+                        },
+                    ) {
+                        Text(hapiUiTr("应用", "Apply"))
+                    }
+                }
             }
         }
 

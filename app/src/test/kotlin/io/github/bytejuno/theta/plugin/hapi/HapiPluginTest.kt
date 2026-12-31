@@ -602,4 +602,53 @@ class HapiPluginTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun sessionDisplayLimitPersistsClampsAndAppliesToExternalSessionGroup() = runTest {
+        val prefs = MemoryStore()
+        val secrets = MemoryStore()
+        val store = HapiConfigStore(prefs, secrets)
+        assertEquals(25, store.sessionDisplayLimit())
+        assertEquals(1, store.setSessionDisplayLimit(0))
+        assertEquals(1, store.sessionDisplayLimit())
+        assertEquals(200, store.setSessionDisplayLimit(999))
+        assertEquals(200, store.sessionDisplayLimit())
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        fun respond(ex: com.sun.net.httpserver.HttpExchange, code: Int, body: String) {
+            val bytes = body.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(code, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.createContext("/") { ex ->
+            when (ex.requestURI.path) {
+                "/api/auth" -> respond(ex, 200, """{"token":"jwt-lim"}""")
+                "/api/sessions" -> respond(
+                    ex,
+                    200,
+                    """{"sessions":[
+                      {"id":"s1","active":true,"createdAt":1,"lastUserMessageAt":100,"metadata":{"name":"Oldest"}},
+                      {"id":"s2","active":true,"createdAt":2,"lastUserMessageAt":200,"metadata":{"name":"Second"}},
+                      {"id":"s3","active":true,"createdAt":3,"lastUserMessageAt":300,"metadata":{"name":"Third"}},
+                      {"id":"s4","active":true,"createdAt":4,"lastUserMessageAt":400,"metadata":{"name":"Fourth"}},
+                      {"id":"s5","active":true,"pinned":true,"createdAt":5,"lastUserMessageAt":50,"metadata":{"name":"Pinned"}}
+                    ]}""",
+                )
+                else -> respond(ex, 404, """{"error":"not found"}""")
+            }
+        }
+        server.start()
+        try {
+            store.save("127.0.0.1:${server.address.port}", autoLogin = false, defaultDirectory = "/w", newAccessToken = "tok", sessionDisplayLimit = 2)
+            assertEquals(2, store.load().sessionDisplayLimit)
+            val client = HapiClient(store)
+            val group = HapiExternalSessionGroup(client, appContext = null)
+            val items = group.loadSessions()
+            assertEquals(2, items.size)
+            assertEquals(listOf("s5", "s4"), items.map { it.id })
+        } finally {
+            server.stop(0)
+        }
+    }
 }

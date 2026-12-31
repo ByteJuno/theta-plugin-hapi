@@ -85,15 +85,21 @@ internal fun HapiSessionHubSheet(
     var showFilter by remember { mutableStateOf("all") } // all | active | archived
     var activeFirst by remember { mutableStateOf(true) }
     var machineFilter by remember { mutableStateOf<String?>(null) }
+    var displayLimit by remember {
+        mutableStateOf(
+            runCatching { client.sessionDisplayLimit() }
+                .getOrDefault(HapiConfigStore.DEFAULT_SESSION_DISPLAY_LIMIT),
+        )
+    }
 
     var creating by remember { mutableStateOf(false) }
 
-    fun reloadList() {
+    fun reloadList(limitOverride: Int = displayLimit) {
         scope.launch {
             loading = true
             error = null
             try {
-                sessions = client.listSessions(activeOnly = false, limit = 100)
+                sessions = client.listSessions(activeOnly = false, limit = limitOverride)
                 machines = runCatching { client.listMachines() }.getOrDefault(emptyList())
             } catch (e: Exception) {
                 error = e.message ?: HapiL10n.tr("无法读取 HAPI 会话列表", "Failed to load HAPI sessions")
@@ -145,7 +151,11 @@ internal fun HapiSessionHubSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = if (creating) hapiUiTr("新建会话", "New Session") else hapiUiTr("HAPI 会话", "HAPI Sessions"),
+                    text = when {
+                        creating -> hapiUiTr("新建会话", "New Session")
+                        !loading -> if (isZh) "HAPI 会话 (${filteredSessions.size})" else "HAPI Sessions (${filteredSessions.size})"
+                        else -> hapiUiTr("HAPI 会话", "HAPI Sessions")
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = colors.onSurface,
@@ -278,6 +288,25 @@ internal fun HapiSessionHubSheet(
                             text = hapiUiTr("活跃优先", "Active first"),
                             style = MaterialTheme.typography.labelSmall,
                             color = if (activeFirst) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                        )
+                    }
+                    Surface(
+                        onClick = {
+                            val presets = listOf(10, 25, 50, 100, 200)
+                            val next = presets.firstOrNull { it > displayLimit } ?: presets.first()
+                            val applied = runCatching { client.setSessionDisplayLimit(next) }
+                                .getOrDefault(HapiConfigStore.clampSessionDisplayLimit(next))
+                            displayLimit = applied
+                            reloadList(limitOverride = applied)
+                        },
+                        shape = CircleShape,
+                        color = colors.surfaceContainerHigh,
+                    ) {
+                        Text(
+                            text = if (isZh) "条数 $displayLimit" else "Limit $displayLimit",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.primary,
                             modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
                         )
                     }

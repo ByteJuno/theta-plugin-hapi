@@ -169,6 +169,10 @@ internal class HapiClient(
 
     fun setPreferWebView(value: Boolean) = configStore.setPreferWebView(value)
 
+    fun sessionDisplayLimit(): Int = configStore.sessionDisplayLimit()
+
+    fun setSessionDisplayLimit(limit: Int): Int = configStore.setSessionDisplayLimit(limit)
+
     suspend fun spawnSession(
         machineId: String?,
         directory: String?,

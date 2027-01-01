@@ -1554,5 +1554,36 @@ internal fun answeredHapiGroups(timeline: List<HapiRichTimelineItem>): Set<Strin
     }
 }
 
+internal data class HapiToolGroupCounts(
+    val total: Int,
+    val running: Int,
+    val completed: Int,
+    val failed: Int,
+    val reasoning: Int,
+)
+
+internal fun HapiRichTimelineItem.ToolGroup.counts() = HapiToolGroupCounts(
+    total = tools.size,
+    running = tools.count { it.status == HapiToolCallStatus.RUNNING },
+    completed = tools.count { it.status == HapiToolCallStatus.COMPLETED },
+    failed = tools.count { it.status == HapiToolCallStatus.ERROR },
+    reasoning = thoughts.size,
+)
+
+internal fun HapiToolGroupCounts.summary(answered: Boolean, chinese: Boolean): String {
+    val main = when {
+        running > 0 -> if (chinese) "工具执行中 $running/$total" else "$running of $total tools running"
+        failed > 0 -> if (chinese) "工具调用 $total 次 · 失败 $failed 次" else "$total tools · $failed failed"
+        answered && total > 0 -> if (chinese) "已调用工具 $total 次" else "Tools used ($total)"
+        total > 0 -> if (chinese) "工具调用 $total 次" else "$total tool calls"
+        else -> if (chinese) "思考过程 $reasoning 段" else "Reasoning ($reasoning)"
+    }
+    val details = buildList {
+        if (running > 0 && failed > 0) add(if (chinese) "$failed 次失败" else "$failed failed")
+        if (reasoning > 0 && total > 0) add(if (chinese) "思考 $reasoning 段" else "$reasoning reasoning")
+    }
+    return listOf(main).plus(details).joinToString(" · ")
+}
+
 internal fun collectTimelineTools(timeline: List<HapiRichTimelineItem>): List<HapiToolCallItem> =
     timeline.filterIsInstance<HapiRichTimelineItem.ToolGroup>().flatMap { it.tools }

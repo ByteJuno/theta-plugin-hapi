@@ -119,6 +119,39 @@ class StructuredSessionToolsTest {
         assertEquals(setOf(withAnswer.first().key), answeredHapiGroups(withAnswer))
     }
 
+    @Test fun activeAndSettledToolGroupsExposeOneSummaryWithAccurateCounts() {
+        fun tool(id: String, status: HapiToolCallStatus) = HapiToolCallItem(
+            id = id,
+            callId = id,
+            name = "exec",
+            canonicalName = "bash",
+            summary = "test",
+            inputText = "pwd",
+            inputJson = null,
+            outputText = "",
+            exitCode = null,
+            status = status,
+            createdAt = 0L,
+            seq = 1L,
+        )
+        val active = HapiRichTimelineItem.ToolGroup(
+            key = "active",
+            tools = listOf(tool("failed", HapiToolCallStatus.ERROR), tool("running", HapiToolCallStatus.RUNNING)),
+            thoughts = listOf(HapiMessage("reasoning", 1, "agent", "checking", 0, kind = "thinking")),
+        )
+        assertEquals(HapiToolGroupCounts(total = 2, running = 1, completed = 0, failed = 1, reasoning = 1), active.counts())
+        assertEquals("1 of 2 tools running · 1 failed · 1 reasoning", active.counts().summary(answered = false, chinese = false))
+        assertEquals("工具执行中 1/2 · 1 次失败 · 思考 1 段", active.counts().summary(answered = false, chinese = true))
+
+        val settled = HapiRichTimelineItem.ToolGroup(
+            key = "settled",
+            tools = listOf(tool("failed", HapiToolCallStatus.ERROR), tool("done", HapiToolCallStatus.COMPLETED)),
+            thoughts = emptyList(),
+        )
+        assertEquals(HapiToolGroupCounts(total = 2, running = 0, completed = 1, failed = 1, reasoning = 0), settled.counts())
+        assertEquals("2 tools · 1 failed", settled.counts().summary(answered = true, chinese = false))
+    }
+
     @Test fun messageLevelReplySurvivesMixedBlocksWithoutEchoingAnIdenticalTextBlock() {
         val request = parse(1, "agent", "[$call]")
         for (blocks in listOf(result, """$result,{"type":"text","text":"done"}""")) {

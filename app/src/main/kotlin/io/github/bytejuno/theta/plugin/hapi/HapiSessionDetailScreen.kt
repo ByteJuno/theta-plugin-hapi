@@ -1572,22 +1572,33 @@ private fun HapiToolRows(
 ) {
     val colors = MaterialTheme.colorScheme
     val okColor = if (isDark) Color(0xFF7DE2A4) else Color(0xFF1B7A43)
-    var thoughtsExpanded by remember(group.key, answered) { mutableStateOf(false) }
     var expanded by remember(group.key, answered) { mutableStateOf(false) }
+    val counts = remember(group) { group.counts() }
+    val summary = counts.summary(answered, HapiL10n.isChineseUi())
     Column(modifier = Modifier.fillMaxWidth()) {
-        if (answered && group.tools.isNotEmpty()) {
-            val count = group.tools.size
-            val failures = group.tools.count { it.status == HapiToolCallStatus.ERROR }
+        if (group.tools.isNotEmpty() || group.thoughts.isNotEmpty()) {
             Row(
                 modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp)
-                    .clickable { expanded = !expanded }.padding(horizontal = 12.dp, vertical = 6.dp),
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                when {
+                    counts.running > 0 -> ThetaCircularProgress(size = 12.dp, strokeWidth = 1.6.dp)
+                    counts.failed > 0 -> HapiWarningIcon(tint = colors.error, modifier = Modifier.size(13.dp))
+                    group.thoughts.isNotEmpty() && counts.total == 0 -> Box(
+                        modifier = Modifier.size(6.dp).clip(CircleShape).background(colors.primary.copy(alpha = 0.7f)),
+                    )
+                    else -> HapiToolKindIcon(
+                        canonicalName = group.tools.firstOrNull()?.canonicalName.orEmpty(),
+                        tint = colors.onSurfaceVariant,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
                 Text(
-                    text = if (failures > 0) hapiUiTr("$count 次调用，$failures 次失败", "$count tools, $failures failed")
-                    else hapiUiTr("已调用工具 $count 次", "Tools used ($count)"),
-                    color = if (failures > 0) colors.error else colors.onSurfaceVariant,
+                    text = summary,
+                    color = if (counts.failed > 0) colors.error else colors.onSurfaceVariant,
                     style = MaterialTheme.typography.labelMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1598,47 +1609,20 @@ private fun HapiToolRows(
             }
             if (!expanded) return@Column
         }
-        if (group.thoughts.isNotEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { thoughtsExpanded = !thoughtsExpanded }
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+
+        if (expanded && group.thoughts.isNotEmpty()) {
+            Column(
+                modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(colors.primary.copy(alpha = 0.7f)),
-                )
-                Text(
-                    text = if (group.thoughts.size == 1) {
-                        hapiUiTr("思考过程", "Reasoning")
-                    } else {
-                        hapiUiTr("思考过程 (${group.thoughts.size})", "Reasoning (${group.thoughts.size})")
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                HapiChevronDownIcon(tint = colors.onSurfaceVariant.copy(alpha = 0.65f))
-            }
-            if (thoughtsExpanded) {
-                Column(
-                    modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    group.thoughts.forEach { t ->
-                        Text(
-                            text = t.text,
-                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
-                            color = colors.onSurfaceVariant,
-                            maxLines = 12,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                group.thoughts.forEach { thought ->
+                    Text(
+                        text = thought.text,
+                        style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
+                        color = colors.onSurfaceVariant,
+                        maxLines = 12,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }

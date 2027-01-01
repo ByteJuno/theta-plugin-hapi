@@ -3,6 +3,7 @@ package io.github.bytejuno.theta.plugin.hapi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -550,16 +551,50 @@ internal object HapiJsonParser {
         val sentFrom = meta?.str("sentFrom")
         val payload = envelope["content"]
 
+        val container = payload as? JsonObject
+        val messageId = id.ifBlank { "block:$seq:$createdAt" }
+        val blockType = container?.str("type")
+        if (blockType == "tool_result") return listOf(toolResult(messageId, seq, createdAt, container, maxChars))
+        val blocks = when {
+            payload is JsonArray -> payload
+            blockType == "tool_use" -> JsonArray(listOf(container))
+            else -> container?.get("content") as? JsonArray
+        }
         if (role.equals("user", ignoreCase = true)) {
-            return listOfNotNull(
+            // Some hubs put tool results next to real user text and attachments. Keep the
+            // delivery receipt only on the user message, never on an individual result.
+            val results = blocks.orEmpty().mapIndexedNotNull { index, item ->
+                val block = item as? JsonObject ?: return@mapIndexedNotNull null
+                if (block.str("type") != "tool_result") return@mapIndexedNotNull null
+                toolResult("$messageId:result:$index", seq, createdAt, block, maxChars)
+            }
+            val userContent = if (results.isEmpty()) payload else {
+                val text = container?.str("text")?.takeIf(String::isNotBlank) ?: blocks.orEmpty().mapNotNull { item ->
+                    val block = item as? JsonObject
+                    block?.takeIf { it.str("type") == "text" }?.str("text")
+                }.joinToString("\n")
+                JsonObject(container.orEmpty() + ("text" to JsonPrimitive(text)))
+            }
+            return results + listOfNotNull(
                 parseUserPayload(
                     id, seq, createdAt, localId, invokedAt, scheduledAt,
-                    deliveryMode, deliveryState, sentFrom, payload, maxChars,
+                    deliveryMode, deliveryState, sentFrom, userContent, maxChars,
                 ),
             )
         }
+        if (blocks != null && container?.get("data") == null && blocks.any { it.isToolBlock() }) {
+            val parsed = assistantBlocks(messageId, seq, createdAt, blocks, maxChars, container?.str("model"))
+            val text = container?.str("text")?.trim().orEmpty()
+            if (text.isEmpty() || parsed.any { it.kind == "message" && it.text == bound(text, maxChars) }) return parsed
+            return parsed + HapiMessage("$messageId:text", seq, "agent", bound(text, maxChars), createdAt)
+        }
 
         return parseAgentPayload(id, seq, createdAt, payload, maxChars)
+    }
+
+    private fun JsonElement.isToolBlock(): Boolean = when ((this as? JsonObject)?.str("type")) {
+        "tool_use", "tool_result" -> true
+        else -> false
     }
 
     private fun unwrapRoleEnvelope(element: JsonElement): JsonObject? {
@@ -905,6 +940,73 @@ internal object HapiJsonParser {
         else listOf(HapiMessage(id = id, seq = seq, role = "agent", text = bound(fallback, maxChars), createdAt = createdAt))
     }
 
+    private fun toolResult(
+        id: String, seq: Long, createdAt: Long, block: JsonObject, maxChars: Int, output: JsonElement? = null,
+    ): HapiMessage {
+        val raw = output ?: block["content"]
+        val preview = extractToolOutput(raw).trim()
+        val exit = (raw as? JsonObject)?.let { it.int("exit_code") ?: it.int("exitCode") }
+        val error = block.bool("is_error") == true || block.bool("isError") == true || (exit != null && exit != 0)
+        val label = if (error && preview.isNotEmpty()) HapiL10n.tr("[错误] ", "[Error] ") else ""
+        return HapiMessage(
+            id = id, seq = seq, role = "agent", text = bound(label + preview, maxChars), createdAt = createdAt,
+            kind = "tool_result", toolCallId = block.str("tool_use_id"), toolOutput = bound(preview, maxChars),
+            toolExitCode = exit, toolIsError = error,
+        )
+    }
+
+    private fun assistantBlocks(
+        id: String, seq: Long, createdAt: Long, content: JsonArray, maxChars: Int, model: String?,
+    ): List<HapiMessage> {
+        val out = mutableListOf<HapiMessage>()
+        content.forEachIndexed { idx, item ->
+            val block = item as? JsonObject ?: return@forEachIndexed
+            val blockId = if (idx == 0) id else "$id:$idx"
+            when (block.str("type")) {
+                "text" -> {
+                    val txt = block.str("text").orEmpty().trim()
+                    if (txt.isNotBlank()) {
+                        out += HapiMessage(id = blockId, seq = seq, role = "agent", text = bound(txt, maxChars), createdAt = createdAt, model = model)
+                    }
+                }
+                "thinking" -> {
+                    val txt = block.str("thinking").orEmpty().trim()
+                    if (txt.isNotBlank()) {
+                        out += HapiMessage(id = blockId, seq = seq, role = "agent", text = bound(txt, maxChars), createdAt = createdAt, kind = "thinking", model = model)
+                    }
+                }
+                "tool_result" -> out += toolResult(blockId, seq, createdAt, block, maxChars)
+                "tool_use" -> {
+                    val toolName = block.str("name") ?: "tool"
+                    val callId = block.str("id") ?: blockId
+                    val inputObj = block["input"] as? JsonObject
+                    val desc = inputObj?.str("description")
+                        ?: inputObj?.str("command")
+                        ?: inputObj?.str("file_path")
+                        ?: inputObj?.str("pattern")
+                        ?: inputObj?.str("query")
+                        ?: block["input"]?.let { compactJson(it, 160) }
+                        ?: ""
+                    val flat = desc.replace(Regex("\\s+"), " ").trim()
+                    val fullInput = when {
+                        inputObj?.str("command") != null -> inputObj.str("command").orEmpty()
+                        block["input"] != null -> formatJsonOrText(block["input"]!!, maxChars)
+                        else -> ""
+                    }
+                    out += HapiMessage(
+                        id = blockId, seq = seq, role = "agent",
+                        text = if (flat.isNotBlank()) "[$toolName] ${flat.take(180)}" else "[$toolName]",
+                        createdAt = createdAt, kind = "tool",
+                        toolCallId = callId, toolName = toolName,
+                        toolTitle = flat.take(80),
+                        toolInput = fullInput, toolInputJson = inputObj, model = model,
+                    )
+                }
+            }
+        }
+        return out
+    }
+
     private fun parseOutputData(
         id: String,
         seq: Long,
@@ -943,52 +1045,7 @@ internal object HapiJsonParser {
                             out += HapiMessage(id = id, seq = seq, role = "agent", text = bound(txt, maxChars), createdAt = createdAt, model = model)
                         }
                     }
-                    is JsonArray -> {
-                        content.forEachIndexed { idx, item ->
-                            val block = item as? JsonObject ?: return@forEachIndexed
-                            val blockId = if (idx == 0) id else "$id:$idx"
-                            when (block.str("type")) {
-                                "text" -> {
-                                    val txt = block.str("text").orEmpty().trim()
-                                    if (txt.isNotBlank()) {
-                                        out += HapiMessage(id = blockId, seq = seq, role = "agent", text = bound(txt, maxChars), createdAt = createdAt, model = model)
-                                    }
-                                }
-                                "thinking" -> {
-                                    val txt = block.str("thinking").orEmpty().trim()
-                                    if (txt.isNotBlank()) {
-                                        out += HapiMessage(id = blockId, seq = seq, role = "agent", text = bound(txt, maxChars), createdAt = createdAt, kind = "thinking", model = model)
-                                    }
-                                }
-                                "tool_use" -> {
-                                    val toolName = block.str("name") ?: "tool"
-                                    val callId = block.str("id") ?: blockId
-                                    val inputObj = block["input"] as? JsonObject
-                                    val desc = inputObj?.str("description")
-                                        ?: inputObj?.str("command")
-                                        ?: inputObj?.str("file_path")
-                                        ?: inputObj?.str("pattern")
-                                        ?: inputObj?.str("query")
-                                        ?: block["input"]?.let { compactJson(it, 160) }
-                                        ?: ""
-                                    val flat = desc.replace(Regex("\\s+"), " ").trim()
-                                    val fullInput = when {
-                                        inputObj?.str("command") != null -> inputObj.str("command").orEmpty()
-                                        block["input"] != null -> formatJsonOrText(block["input"]!!, maxChars)
-                                        else -> ""
-                                    }
-                                    out += HapiMessage(
-                                        id = blockId, seq = seq, role = "agent",
-                                        text = if (flat.isNotBlank()) "[$toolName] ${flat.take(180)}" else "[$toolName]",
-                                        createdAt = createdAt, kind = "tool",
-                                        toolCallId = callId, toolName = toolName,
-                                        toolTitle = flat.take(80),
-                                        toolInput = fullInput, toolInputJson = inputObj, model = model,
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    is JsonArray -> out += assistantBlocks(id, seq, createdAt, content, maxChars, model)
                     else -> {}
                 }
                 out
@@ -997,25 +1054,14 @@ internal object HapiJsonParser {
                 val message = data["message"] as? JsonObject ?: return emptyList()
                 val content = message["content"] as? JsonArray ?: return emptyList()
                 val out = mutableListOf<HapiMessage>()
-                val toolUseResult = data["toolUseResult"]
+                val toolUseResult = data["toolUseResult"]?.takeUnless { it is JsonNull }?.takeIf {
+                    content.count { (it as? JsonObject)?.str("type") == "tool_result" } == 1
+                }
                 content.forEachIndexed { idx, item ->
                     val block = item as? JsonObject ?: return@forEachIndexed
                     val blockId = if (idx == 0) id else "$id:$idx"
                     when (block.str("type")) {
-                        "tool_result" -> {
-                            val callId = block.str("tool_use_id")
-                            val rawOut = toolUseResult ?: block["content"]
-                            val preview = extractToolOutput(rawOut).trim()
-                            val isError = block.bool("is_error") == true
-                            out += HapiMessage(
-                                id = blockId, seq = seq, role = "agent",
-                                text = if (preview.isBlank()) "" else bound(if (isError) "${HapiL10n.tr("[错误]", "[Error]")} $preview" else preview, maxChars),
-                                createdAt = createdAt, kind = "tool_result",
-                                toolCallId = callId,
-                                toolOutput = bound(preview, maxChars),
-                                toolIsError = isError,
-                            )
-                        }
+                        "tool_result" -> out += toolResult(blockId, seq, createdAt, block, maxChars, toolUseResult)
                         "text" -> {
                             val txt = block.str("text").orEmpty().trim()
                             if (txt.isNotBlank()) {
@@ -1093,7 +1139,8 @@ internal object HapiJsonParser {
                     ?: rawArgs?.let { compactJson(it, 160) }
                     ?: ""
                 val flat = summaryDetail.replace(Regex("\\s+"), " ").trim()
-                val outputText = extractToolOutput(data["output"] ?: data["result"]).replace(agyTaskTrailerRegex, "").trim()
+                val rawOutput = data["output"]?.takeUnless { it is JsonNull } ?: data["result"]?.takeUnless { it is JsonNull }
+                val outputText = extractToolOutput(rawOutput).replace(agyTaskTrailerRegex, "").trim()
                 val inputText = when {
                     inputObj?.str("command") != null -> inputObj.str("command").orEmpty()
                     rawArgs != null -> formatJsonOrText(rawArgs, maxChars)
@@ -1107,7 +1154,7 @@ internal object HapiJsonParser {
                         toolCallId = callId, toolName = canonical,
                         toolTitle = flat.take(80),
                         toolInput = inputText, toolInputJson = inputObj,
-                        toolOutput = bound(outputText, maxChars),
+                        toolOutput = bound(outputText, maxChars).takeIf { rawOutput != null },
                         toolIsError = isError,
                     ),
                 )
@@ -1334,12 +1381,71 @@ internal object HapiJsonParser {
     internal fun JsonObject.int(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
 }
 
+// Pair before grouping so a result can update a call across narration or page boundaries.
+// The list is rebuilt from the messages on every page merge. Never guess between parallel calls.
+private fun pairToolResults(messages: List<HapiMessage>): List<HapiMessage?> {
+    val ordered = if ((1 until messages.size).any { messages[it].seq < messages[it - 1].seq }) {
+        messages.sortedBy { it.seq }
+    } else messages
+    val rows = ordered.toMutableList<HapiMessage?>()
+    val pending = mutableMapOf<String, MutableSet<Int>>()
+    val running = mutableSetOf<Int>()
+    fun resolve(index: Int) {
+        val msg = ordered[index]
+        val callId = msg.toolCallId?.takeIf(String::isNotBlank)
+        val target = if (callId != null) pending[callId]?.singleOrNull() else running.singleOrNull()
+        if (target == null) {
+            // An earlier page may not be loaded. Keep the output available in details only.
+            val label = HapiL10n.tr("工具结果", "Tool result")
+            rows[index] = msg.copy(kind = "tool", text = label, toolName = label, toolOutput = msg.toolOutput ?: msg.text)
+            return
+        }
+        val call = ordered[target]
+        rows[target] = call.copy(
+            toolOutput = msg.toolOutput ?: msg.text,
+            toolExitCode = msg.toolExitCode,
+            toolIsError = msg.toolIsError,
+        )
+        running.remove(target)
+        pending.remove(call.toolCallId)
+        rows[index] = null
+    }
+
+    // Blocks within one envelope share a sequence. A result may precede its request.
+    // Delay only unmatched named results, never across a new user turn or a new sequence.
+    val deferred = mutableListOf<Int>()
+    fun flushDeferred() {
+        deferred.forEach(::resolve)
+        deferred.clear()
+    }
+    for ((index, msg) in ordered.withIndex()) {
+        if (deferred.isNotEmpty() && ordered[deferred.first()].seq != msg.seq) flushDeferred()
+        val callId = msg.toolCallId?.takeIf(String::isNotBlank)
+        when (msg.kind) {
+            "tool" -> if (msg.toolOutput == null && !msg.toolIsError && msg.toolExitCode == null) {
+                if (callId != null) pending.getOrPut(callId) { mutableSetOf() }.add(index)
+                running.add(index)
+            }
+            "tool_result" -> if (callId != null && callId !in pending) deferred.add(index) else resolve(index)
+            "usage", "meta", "thinking" -> Unit
+            else -> {
+                if (msg.role.equals("user", ignoreCase = true) && msg.kind != "event") {
+                    flushDeferred()
+                    pending.clear()
+                }
+                running.clear()
+            }
+        }
+    }
+    flushDeferred()
+    return rows
+}
+
 internal fun buildRichHapiTimeline(messages: List<HapiMessage>): List<HapiRichTimelineItem> {
     val result = mutableListOf<HapiRichTimelineItem>()
     val pendingThoughts = mutableListOf<HapiMessage>()
     val pendingTools = mutableListOf<HapiToolCallItem>()
-    val toolIndexByCallId = LinkedHashMap<String, Pair<Int, Boolean>>() // callId -> (index in pendingTools, flushed?)
-    val allToolsGlobal = mutableListOf<HapiToolCallItem>()
+    var toolCount = 0
 
     fun flushTools() {
         if (pendingTools.isNotEmpty() || pendingThoughts.isNotEmpty()) {
@@ -1353,62 +1459,11 @@ internal fun buildRichHapiTimeline(messages: List<HapiMessage>): List<HapiRichTi
             )
             pendingTools.clear()
             pendingThoughts.clear()
-            toolIndexByCallId.entries.forEach { entry ->
-                if (!entry.value.second) entry.setValue(entry.value.first to true)
-            }
         }
     }
 
-    fun applyToolResult(msg: HapiMessage) {
-        val callId = msg.toolCallId
-        val localIdx = if (callId != null) {
-            val mapped = toolIndexByCallId[callId]
-            if (mapped != null && !mapped.second) mapped.first else -1
-        } else {
-            pendingTools.indexOfLast { it.status == HapiToolCallStatus.RUNNING }
-        }
-        if (localIdx in pendingTools.indices) {
-            val existing = pendingTools[localIdx]
-            val outText = msg.toolOutput?.takeIf { it.isNotBlank() } ?: msg.text
-            val nextStatus = if (msg.toolIsError || (msg.toolExitCode != null && msg.toolExitCode != 0)) {
-                HapiToolCallStatus.ERROR
-            } else {
-                HapiToolCallStatus.COMPLETED
-            }
-            pendingTools[localIdx] = existing.copy(
-                outputText = outText,
-                exitCode = msg.toolExitCode ?: existing.exitCode,
-                status = nextStatus,
-            )
-            return
-        }
-        // Check already-flushed tool groups (e.g. interleaved assistant narration)
-        if (callId != null) {
-            for (i in result.indices.reversed()) {
-                val grp = result[i] as? HapiRichTimelineItem.ToolGroup ?: continue
-                val tIdx = grp.tools.indexOfFirst { it.callId == callId }
-                if (tIdx >= 0) {
-                    val existing = grp.tools[tIdx]
-                    val outText = msg.toolOutput?.takeIf { it.isNotBlank() } ?: msg.text
-                    val nextStatus = if (msg.toolIsError || (msg.toolExitCode != null && msg.toolExitCode != 0)) {
-                        HapiToolCallStatus.ERROR
-                    } else {
-                        HapiToolCallStatus.COMPLETED
-                    }
-                    val updatedList = grp.tools.toMutableList()
-                    updatedList[tIdx] = existing.copy(
-                        outputText = outText,
-                        exitCode = msg.toolExitCode ?: existing.exitCode,
-                        status = nextStatus,
-                    )
-                    result[i] = grp.copy(tools = updatedList)
-                    return
-                }
-            }
-        }
-    }
-
-    for (msg in messages) {
+    for (msg in pairToolResults(messages)) {
+        if (msg == null) continue
         if (msg.kind == "usage" || msg.kind == "meta") continue
         when {
             msg.role.equals("user", ignoreCase = true) && msg.kind == "event" -> {
@@ -1441,14 +1496,14 @@ internal fun buildRichHapiTimeline(messages: List<HapiMessage>): List<HapiRichTi
                 val diffPath = inputJson?.let { obj -> (obj["file_path"] ?: obj["path"]) as? JsonPrimitive }?.contentOrNull
                 val summary = msg.toolTitle?.takeIf { it.isNotBlank() }
                     ?: msg.text.removePrefix("[$rawName]").trim().ifBlank { canonical }
-                val hasInlineOutput = !msg.toolOutput.isNullOrBlank() || msg.toolIsError
+                val hasInlineOutput = msg.toolOutput != null || msg.toolExitCode != null
                 val status = when {
                     msg.toolIsError || (msg.toolExitCode != null && msg.toolExitCode != 0) -> HapiToolCallStatus.ERROR
                     hasInlineOutput -> HapiToolCallStatus.COMPLETED
                     else -> HapiToolCallStatus.RUNNING
                 }
                 val item = HapiToolCallItem(
-                    id = msg.id.ifBlank { "tool:${msg.seq}:${allToolsGlobal.size}" },
+                    id = msg.id.ifBlank { "tool:${msg.seq}:${toolCount}" },
                     callId = msg.toolCallId,
                     name = rawName,
                     canonicalName = canonical,
@@ -1464,13 +1519,11 @@ internal fun buildRichHapiTimeline(messages: List<HapiMessage>): List<HapiRichTi
                     diffNewText = diffNew,
                     diffFilePath = diffPath,
                 )
-                val idx = pendingTools.size
+                // A pending call must stay visible without keeping its finished neighbours open.
+                val wasRunning = pendingTools.lastOrNull()?.status == HapiToolCallStatus.RUNNING
+                if (pendingTools.isNotEmpty() && wasRunning != (status == HapiToolCallStatus.RUNNING)) flushTools()
                 pendingTools += item
-                allToolsGlobal += item
-                msg.toolCallId?.let { toolIndexByCallId[it] = idx to false }
-            }
-            msg.kind == "tool_result" -> {
-                applyToolResult(msg)
+                toolCount++
             }
             msg.kind == "event" -> {
                 flushTools()
@@ -1484,6 +1537,21 @@ internal fun buildRichHapiTimeline(messages: List<HapiMessage>): List<HapiRichTi
     }
     flushTools()
     return result
+}
+
+// Only used by the standalone screen. The native host owns its own lazy timeline.
+internal fun answeredHapiGroups(timeline: List<HapiRichTimelineItem>): Set<String> = buildSet {
+    var answered = false
+    for (item in timeline.asReversed()) {
+        when (item) {
+            is HapiRichTimelineItem.UserMessage -> answered = false
+            is HapiRichTimelineItem.AssistantMessage -> if (item.message.text.isNotBlank()) answered = true
+            is HapiRichTimelineItem.EventChip -> Unit
+            is HapiRichTimelineItem.ToolGroup -> if (answered && item.tools.none { it.status == HapiToolCallStatus.RUNNING }) {
+                add(item.key)
+            }
+        }
+    }
 }
 
 internal fun collectTimelineTools(timeline: List<HapiRichTimelineItem>): List<HapiToolCallItem> =

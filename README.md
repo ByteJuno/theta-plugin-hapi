@@ -15,7 +15,8 @@ Build the Theta SDK containing `RemoteSessionProvider` with `./gradlew :sdk:publ
 ## Highlights (v0.7.0)
 
 - **Real-time SSE Streaming (`GET /api/events`)** — sticky `Last-Event-ID`, exponential backoff, visibility reporting, and automatic polling fallback when disconnected.
-- **Official-App Chat Chrome & Rich Timeline** — centered session switcher pill with vector agent flavor icons, unified `⚙` + `⋯` glass capsule, context usage pill (`%`), paired tool call cards, thinking pulse (`Considering…`), and centered agent event chips.
+- **Official-App Chat Chrome & Rich Timeline** — centered session switcher pill with vector agent flavor icons, unified `⚙` + `⋯` glass capsule, context usage pill (`%`), single-line tool calls with on-demand details, thinking pulse (`Considering…`), and centered agent event chips.
+- **Session history** pairs structured calls and results by call ID, including pages loaded later. Unmatched results stay inspectable in a separate row. Completed steps collapse when the answer appears. Pending tools and approval prompts remain visible.
 - **Tool Details Sheet** — inspect full input, exit code, horizontally scrollable monospace output, inline colored diffs for `Edit`/`Write`, copy buttons, and `< 1 / N >` tool paging.
 - **Files & Git Diff Inspector** — 3-tab hub (`Changes` | `Browse` | `Search`), grouped `Staged` / `Unstaged` lists with `+add -del` & status badges (`A`/`M`/`D`/`?`/`R`), unified line-numbered colored diff viewer, and full UTF-8 file viewer.
 - **Theta composer** — `+` quick actions (Files & Git, `/` commands, Queue/Steer mode, Web/Terminal), Scratchlist drawer, Scheduled Send picker (`+15m`/`+1h`/`+3h`/`Tomorrow 09:00`), `/` & `$` autocomplete popup, Queued Messages bar (`Steer` / `Cancel`), and circular `↑` Send / `■` Stop button.

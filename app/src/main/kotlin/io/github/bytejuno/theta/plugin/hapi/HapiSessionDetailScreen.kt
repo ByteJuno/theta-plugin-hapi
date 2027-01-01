@@ -1111,8 +1111,7 @@ private fun HapiNativeShell(
                             answered = item.key in answeredGroups,
                             isDark = isDark,
                             onTapTool = { tool ->
-                                val globalIdx = toolGlobalIndexMap[tool.id] ?: 0
-                                onOpenToolDetail(globalIdx)
+                                toolGlobalIndexMap[tool.id]?.let(onOpenToolDetail)
                             },
                         )
                         is HapiRichTimelineItem.EventChip -> HapiEventChipRow(msg = item.message, isDark = isDark)

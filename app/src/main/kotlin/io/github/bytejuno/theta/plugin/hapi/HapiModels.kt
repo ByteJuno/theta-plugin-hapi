@@ -1519,6 +1519,9 @@ internal fun buildRichHapiTimeline(messages: List<HapiMessage>): List<HapiRichTi
                     diffNewText = diffNew,
                     diffFilePath = diffPath,
                 )
+                // A pending call must stay visible without keeping its finished neighbours open.
+                val wasRunning = pendingTools.lastOrNull()?.status == HapiToolCallStatus.RUNNING
+                if (pendingTools.isNotEmpty() && wasRunning != (status == HapiToolCallStatus.RUNNING)) flushTools()
                 pendingTools += item
                 toolCount++
             }

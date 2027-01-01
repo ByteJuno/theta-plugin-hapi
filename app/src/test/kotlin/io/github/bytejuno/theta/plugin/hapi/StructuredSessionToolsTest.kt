@@ -143,6 +143,27 @@ class StructuredSessionToolsTest {
         assertEquals(RemoteToolState.SUCCEEDED, rows.single().toolState)
     }
 
+    @Test fun completedRowsFoldAroundAStillRunningCallAndKeepTheirDetailIndices() {
+        val three = parse(1, "agent", "[$call,${call.replace("s1", "s2")},${call.replace("s1", "s3")}]")
+        val results = parse(2, "user", "[$result,${result.replace("s1", "s3")}]")
+        val reply = parse(3, "agent", """{"text":"ok"}""")
+        val timeline = buildRichHapiTimeline(three + results + reply)
+        val answered = answeredHapiGroups(timeline)
+        val groups = timeline.filterIsInstance<HapiRichTimelineItem.ToolGroup>()
+        assertEquals(listOf(true, false, true), groups.map { it.key in answered })
+        assertEquals(listOf("s1", "s2", "s3"), collectTimelineTools(timeline).map { it.callId })
+        var inspected = -1
+        val rows = timeline.toNativeMessages { inspected = it }
+        for (index in 0..2) {
+            rows[index].inspect!!.invoke()
+            assertEquals(index, inspected)
+        }
+        val completed = buildRichHapiTimeline(three + results + reply + parse(4, "user", result.replace("s1", "s2")))
+        val group = completed.filterIsInstance<HapiRichTimelineItem.ToolGroup>().single()
+        assertEquals(setOf(group.key), answeredHapiGroups(completed))
+        assertEquals(3, group.tools.size)
+    }
+
     @Test fun repeatedIdsNeverOverwriteCompletedRowsOrChooseBetweenParallelCalls() {
         val first = parse(1, "agent", call)
         val second = parse(2, "agent", call)
@@ -152,7 +173,14 @@ class StructuredSessionToolsTest {
         assertEquals(listOf(RemoteToolState.RUNNING, RemoteToolState.RUNNING, RemoteToolState.SUCCEEDED), parallel.map { it.toolState })
         val repeated = buildRichHapiTimeline(first + done + extra).toNativeMessages {}
         assertEquals(listOf("line one\nline two", "extra\nline two"), repeated.map { it.detail })
-        val reused = buildRichHapiTimeline(first + done + second.map { it.copy(seq = 4) } + extra).toNativeMessages {}
+        val timeline = buildRichHapiTimeline(first + done + second.map { it.copy(seq = 4) } + extra)
+        var inspected = -1
+        val reused = timeline.toNativeMessages { inspected = it }
+        for (index in listOf(1, 0, 1)) {
+            reused[index].inspect!!.invoke()
+            assertEquals(index, inspected)
+            assertEquals(reused[index].detail, collectTimelineTools(timeline)[inspected].outputText)
+        }
         assertEquals(repeated.map { it.detail }, reused.map { it.detail })
         assertEquals(listOf("screen_capture", "screen_capture"), reused.map { it.title })
     }
